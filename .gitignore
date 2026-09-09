@@ -1,0 +1,16 @@
+# Build artifacts
+.build/
+.swiftpm/
+build/
+
+# macOS
+.DS_Store
+*.xcuserstate
+xcuserdata/
+
+# Private reference material (format-ring screenshots, source video, …)
+.reference/
+
+# Internal working docs, not part of the published repository
+DESIGN.md
+PLAN.md
