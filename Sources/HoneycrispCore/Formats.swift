@@ -10,10 +10,10 @@ public enum FileCategory: String, Sendable, CaseIterable {
         if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { return .folder }
         switch url.pathExtension.lowercased() {
         case "jpg", "jpeg", "png", "webp", "heic", "heif", "tiff", "tif", "svg", "gif", "bmp", "avif": return .image
-        case "mp4", "mov", "m4v": return .video
-        case "m4a", "wav", "flac", "caf", "aif", "aiff", "mp3": return .audio
+        case "mp4", "mov", "m4v", "avi", "mpg", "mpeg", "ts", "mts", "3gp": return .video
+        case "m4a", "wav", "flac", "caf", "aif", "aiff", "mp3", "aac": return .audio
         case "pdf": return .pdf
-        case "txt", "md", "csv", "log": return .text
+        case "txt", "md", "markdown", "csv", "tsv", "log", "json", "yaml", "yml", "xml": return .text
         case "zip", "tar", "gz", "gzip", "tgz": return .archive
         default: return .other
         }
@@ -64,16 +64,18 @@ public enum OutputFormat: String, CaseIterable, Codable, Sendable, Identifiable 
 }
 
 public enum FileTool: String, Sendable, CaseIterable, Identifiable {
-    case compressImage, resizeImage, cropImage, trimVideo, cropVideo, mergePDF, splitPDF
+    case compressImage, resizeImage, cropImage, transformImage, trimVideo, cropVideo, compressVideo, trimAudio, mergePDF, splitPDF, compressPDF, editPDFPages
     public var id: String { rawValue }
     public var label: String {
         switch self {
-        case .compressImage: "Compress"
+        case .compressImage, .compressVideo, .compressPDF: "Compress"
         case .resizeImage: "Resize"
         case .cropImage, .cropVideo: "Crop"
-        case .trimVideo: "Trim"
+        case .transformImage: "Transform"
+        case .trimVideo, .trimAudio: "Trim"
         case .mergePDF: "Merge"
         case .splitPDF: "Split"
+        case .editPDFPages: "Pages"
         }
     }
     public var title: String {
@@ -81,20 +83,27 @@ public enum FileTool: String, Sendable, CaseIterable, Identifiable {
         case .compressImage: "Compress Image"
         case .resizeImage: "Resize Image"
         case .cropImage: "Crop Image"
+        case .transformImage: "Rotate, Flip & Clean"
         case .trimVideo: "Trim Video"
         case .cropVideo: "Crop Video"
+        case .compressVideo: "Compress Video"
+        case .trimAudio: "Trim Audio"
         case .mergePDF: "Merge PDFs"
         case .splitPDF: "Split PDF"
+        case .compressPDF: "Compress PDF"
+        case .editPDFPages: "Rotate & Edit Pages"
         }
     }
     public var symbol: String {
         switch self {
-        case .compressImage: "arrow.down.right.and.arrow.up.left"
+        case .compressImage, .compressVideo, .compressPDF: "arrow.down.right.and.arrow.up.left"
         case .resizeImage: "arrow.up.left.and.arrow.down.right"
         case .cropImage, .cropVideo: "crop"
-        case .trimVideo: "scissors"
+        case .transformImage: "rotate.right"
+        case .trimVideo, .trimAudio: "scissors"
         case .mergePDF: "doc.on.doc"
         case .splitPDF: "rectangle.split.2x1"
+        case .editPDFPages: "doc.badge.gearshape"
         }
     }
 }
@@ -120,7 +129,7 @@ public struct FormatRegistry: Sendable {
     public func recipes(for url: URL) -> [ConversionRecipe] {
         let formats: [OutputFormat]
         switch FileCategory.detect(url) {
-        case .image: formats = [.png, .jpg, .heic, .tiff, .webp, .gif, .pdf].filter { !$0.isImage || writableImages.contains($0) }
+        case .image: formats = [.png, .jpg, .heic, .tiff, .webp, .gif, .pdf, .txt].filter { !$0.isImage || writableImages.contains($0) }
         case .video: formats = [.mp4, .mov, .gif, .m4a, .wav, .flac, .caf]
         case .audio: formats = [.m4a, .wav, .flac, .caf]
         case .pdf: formats = [.png, .jpg, .txt]
@@ -132,13 +141,55 @@ public struct FormatRegistry: Sendable {
         return formats.filter { $0 != current }.map { ConversionRecipe(format: $0) }
     }
 
+    public func recipes(for urls: [URL]) -> [ConversionRecipe] {
+        guard !urls.isEmpty else { return [] }
+        if urls.count == 1, let first = urls.first {
+            return recipes(for: first)
+        }
+        let categories = Set(urls.map { FileCategory.detect($0) })
+        let formats: [OutputFormat]
+        if categories == [.image] {
+            let matching = Set(urls.compactMap { OutputFormat.matching($0) })
+            let uniformCurrent = matching.count == 1 ? matching.first : nil
+            formats = [.png, .jpg, .heic, .tiff, .webp, .gif, .pdf, .txt, .zip, .tar]
+                .filter { (!$0.isImage || writableImages.contains($0)) && (!$0.isImage || $0 != uniformCurrent) }
+        } else if categories == [.pdf] {
+            formats = [.pdf, .png, .jpg, .txt, .zip, .tar]
+        } else if categories == [.video] {
+            formats = [.mp4, .mov, .m4a, .wav, .flac, .zip, .tar]
+        } else if categories == [.audio] {
+            formats = [.m4a, .wav, .flac, .caf, .zip, .tar]
+        } else if categories == [.text] {
+            formats = [.pdf, .zip, .tar]
+        } else {
+            formats = [.zip, .tar]
+        }
+        return formats.map { ConversionRecipe(format: $0) }
+    }
+
     public func tools(for url: URL) -> [FileTool] {
         switch FileCategory.detect(url) {
-        case .image: [.compressImage, .resizeImage, .cropImage]
-        case .video: [.trimVideo, .cropVideo]
-        case .pdf: [.mergePDF, .splitPDF]
+        case .image: [.compressImage, .resizeImage, .cropImage, .transformImage]
+        case .video: [.trimVideo, .cropVideo, .compressVideo]
+        case .audio: [.trimAudio]
+        case .pdf: [.mergePDF, .splitPDF, .compressPDF, .editPDFPages]
         default: []
         }
+    }
+
+    public func tools(for urls: [URL]) -> [FileTool] {
+        guard !urls.isEmpty else { return [] }
+        if urls.count == 1, let first = urls.first {
+            return tools(for: first)
+        }
+        let categories = Set(urls.map { FileCategory.detect($0) })
+        if categories == [.pdf] {
+            return [.mergePDF]
+        }
+        if categories == [.image] {
+            return [.compressImage, .resizeImage, .transformImage]
+        }
+        return []
     }
 }
 

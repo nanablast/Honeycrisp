@@ -14,15 +14,24 @@ public struct NormalizedCrop: Sendable, Equatable {
 
 public enum VideoCodec: String, Sendable, CaseIterable { case h264, hevc }
 
+public enum VideoResolution: String, Sendable, CaseIterable { case original, p1080, p720 }
+
 public struct ConversionOptions: Sendable {
     public var quality: Double = 0.82
     public var width: Int?
     public var height: Int?
     public var crop: NormalizedCrop?
+    public var stripMetadata: Bool = false
+    public var rotationDegrees: Int = 0
+    public var flipHorizontal: Bool = false
+    public var flipVertical: Bool = false
     public var trimStart: Double = 0
     public var trimEnd: Double?
     public var codec: VideoCodec = .h264
+    public var videoResolution: VideoResolution = .original
     public var pages: [Int]?
+    public var pdfCompressionDPI: Int = 144
+    public var pdfRotationDegrees: Int = 0
     public var gifFrameRate: Int = 12
     public var gifMaxDimension: Int = 720
     public init() {}
@@ -72,32 +81,73 @@ public actor ConversionService {
         try Task.checkCancellation()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         progress(0.01)
+
+        if request.sources.count > 1 && !isSingleOutputMultiSource(request) {
+            let total = Double(request.sources.count)
+            var combinedOutputs: [URL] = []
+            for (index, source) in request.sources.enumerated() {
+                try Task.checkCancellation()
+                let singleRequest = ConversionRequest(
+                    source: source,
+                    format: request.format,
+                    tool: request.tool,
+                    options: request.options
+                )
+                let indexDouble = Double(index)
+                let itemOutputs = try await runEngine(for: singleRequest, in: directory) { itemProgress in
+                    progress((indexDouble + itemProgress) / total)
+                }
+                combinedOutputs.append(contentsOf: itemResultsSanitized(itemOutputs))
+            }
+            guard !combinedOutputs.isEmpty else {
+                throw ConversionError.failed("No output was created. Try another format.")
+            }
+            progress(1)
+            return combinedOutputs
+        }
+
+        let results = try await runEngine(for: request, in: directory, progress: progress)
+        try Task.checkCancellation()
+        guard !results.isEmpty, results.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+            throw ConversionError.failed("No output was created. Try another format.")
+        }
+        progress(1)
+        return results
+    }
+
+    private func itemResultsSanitized(_ urls: [URL]) -> [URL] {
+        urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    private func isSingleOutputMultiSource(_ request: ConversionRequest) -> Bool {
+        if request.format.isArchive && request.format != .extract { return true }
+        if request.tool == .mergePDF { return true }
+        if request.format == .pdf && request.sources.allSatisfy({ FileCategory.detect($0) == .pdf }) { return true }
+        if request.format == .pdf && request.sources.allSatisfy({ FileCategory.detect($0) == .image }) { return true }
+        return false
+    }
+
+    private func runEngine(
+        for request: ConversionRequest,
+        in directory: URL,
+        progress: @escaping ConversionProgress
+    ) async throws -> [URL] {
         let engine: any ConversionEngine
         if request.format.isArchive {
             engine = ArchiveConverter()
-        } else if request.format == .pdf || FileCategory.detect(request.source) == .pdf {
+        } else if request.tool == .mergePDF || request.tool == .splitPDF || request.tool == .compressPDF || request.tool == .editPDFPages
+                    || request.format == .pdf || FileCategory.detect(request.source) == .pdf {
             engine = PDFConverter()
-        } else if request.format.isAudio {
+        } else if request.tool == .trimAudio || request.format.isAudio {
             engine = AudioConverter()
-        } else if FileCategory.detect(request.source) == .video {
+        } else if request.tool == .compressVideo || FileCategory.detect(request.source) == .video {
             engine = VideoConverter()
         } else if FileCategory.detect(request.source) == .image {
             engine = ImageConverter()
         } else {
             throw ConversionError.unsupported("This conversion is not available for \(request.source.lastPathComponent).")
         }
-        do {
-            let results = try await engine.convert(request, in: directory, progress: progress)
-            try Task.checkCancellation()
-            guard !results.isEmpty, results.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
-                throw ConversionError.failed("No output was created. Try another format.")
-            }
-            progress(1)
-            return results
-        } catch {
-            // Each job owns a new directory. Never remove a source or a user-selected folder.
-            throw error
-        }
+        return try await engine.convert(request, in: directory, progress: progress)
     }
 }
 

@@ -64,6 +64,9 @@ public struct ArchiveConverter: ConversionEngine {
     public init() {}
 
     public func convert(_ request: ConversionRequest, in directory: URL, progress: @escaping ConversionProgress) async throws -> [URL] {
+        if request.sources.count > 1 {
+            return try await bundleMultiple(request, in: directory, progress: progress)
+        }
         let category = FileCategory.detect(request.source)
         if request.format == .extract {
             guard category == .archive else { throw ConversionError.invalidInput("Choose a ZIP, TAR, or GZIP archive to extract.") }
@@ -114,12 +117,10 @@ public struct ArchiveConverter: ConversionEngine {
         }
         let listing = try await SystemProcess.run("/usr/bin/tar", ["-tf", source.path], cwd: directory)
         guard let names = String(data: listing, encoding: .utf8) else { throw ConversionError.invalidInput("This archive has unreadable file names.") }
-        try Self.validateEntryNames(names.split(separator: "\n").map(String.init))
+        let entryNames = names.split(separator: "\n").map(String.init)
+        try Self.validateEntryNames(entryNames)
         let details = try await SystemProcess.run("/usr/bin/tar", ["-tvf", source.path], cwd: directory)
-        let entries = String(decoding: details, as: UTF8.self).split(separator: "\n")
-        guard !entries.contains(where: { $0.first == "l" || $0.first == "h" || $0.contains(" link to ") }) else {
-            throw ConversionError.unsupported("This archive contains symbolic or hard links. Extract it with Finder or Archive Utility instead.")
-        }
+        try Self.validateTarListingDetails(String(decoding: details, as: UTF8.self), expectedNames: entryNames)
         progress(0.25)
         var stem = source.deletingPathExtension().lastPathComponent
         if stem.hasSuffix(".tar") { stem = String(stem.dropLast(4)) }
@@ -128,6 +129,68 @@ public struct ArchiveConverter: ConversionEngine {
         _ = try await SystemProcess.run("/usr/bin/tar", ["-xf", source.path, "-C", output.path, "--no-same-owner", "--no-same-permissions"], cwd: directory)
         progress(1)
         return output
+    }
+
+    private func bundleMultiple(_ request: ConversionRequest, in directory: URL, progress: @escaping ConversionProgress) async throws -> [URL] {
+        guard request.format == .zip || request.format == .tar else {
+            throw ConversionError.unsupported("Choose ZIP or TAR to archive multiple files.")
+        }
+        let manager = FileManager.default
+        let staging = directory.appendingPathComponent(".bundle-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: staging) }
+
+        var stagedNames: [String] = []
+        for (index, source) in request.sources.enumerated() {
+            try Task.checkCancellation()
+            let dest = FileUtilities.uniqueURL(in: staging, name: source.lastPathComponent)
+            let isDir = (try? source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            if !isDir {
+                do {
+                    try manager.linkItem(at: source, to: dest)
+                } catch {
+                    try manager.copyItem(at: source, to: dest)
+                }
+            } else {
+                try manager.copyItem(at: source, to: dest)
+            }
+            stagedNames.append(dest.lastPathComponent)
+            progress(0.35 * Double(index + 1) / Double(request.sources.count))
+        }
+
+        let output = FileUtilities.outputURL(
+            for: directory.appendingPathComponent("Archive"),
+            format: request.format,
+            in: directory
+        )
+        switch request.format {
+        case .zip:
+            _ = try await SystemProcess.run("/usr/bin/ditto", ["-c", "-k", "--norsrc", staging.path, output.path], cwd: directory)
+        case .tar:
+            _ = try await SystemProcess.run("/usr/bin/tar", ["-cf", output.path, "-C", staging.path, "--"] + stagedNames, cwd: directory)
+        default:
+            throw ConversionError.unsupported("Choose ZIP or TAR to archive multiple files.")
+        }
+        progress(1)
+        return [output]
+    }
+
+    public static func validateTarListingDetails(_ detailsOutput: String, expectedNames: [String]) throws {
+        let lines = detailsOutput.split(separator: "\n").map(String.init)
+        for line in lines {
+            guard let modeChar = line.first, modeChar == "-" || modeChar == "d" else {
+                throw ConversionError.unsupported("This archive contains symbolic links, hard links, or special files. Extract it with Finder or Archive Utility instead.")
+            }
+        }
+        if lines.count == expectedNames.count {
+            for (line, name) in zip(lines, expectedNames) {
+                let normalizedName = name.hasSuffix("/") ? String(name.dropLast()) : name
+                let endsWithExpected = line.hasSuffix(name) || line.hasSuffix(normalizedName)
+                if !endsWithExpected && (line.contains("\(normalizedName) link to ") || line.contains("\(normalizedName) -> ")) {
+                    throw ConversionError.unsupported("This archive contains symbolic or hard links. Extract it with Finder or Archive Utility instead.")
+                }
+            }
+        }
     }
 
     public static func validateEntryNames(_ names: [String]) throws {

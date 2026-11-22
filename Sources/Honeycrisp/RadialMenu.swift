@@ -11,7 +11,8 @@ enum RingAction: Identifiable, Equatable {
 }
 
 @MainActor final class RingModel: ObservableObject {
-    @Published var source: URL?
+    @Published var sources: [URL] = []
+    var source: URL? { sources.first }
     @Published var actions: [RingAction] = []
     @Published var selectedIndex: Int?
     @Published var toolsMode = false
@@ -22,7 +23,11 @@ enum RingAction: Identifiable, Equatable {
     private let registry = FormatRegistry()
 
     func configure(source: URL, tools: Bool, keyboard: Bool = false, apply: @escaping (RingAction) -> Void) {
-        self.source = source
+        configure(sources: [source], tools: tools, keyboard: keyboard, apply: apply)
+    }
+
+    func configure(sources: [URL], tools: Bool, keyboard: Bool = false, apply: @escaping (RingAction) -> Void) {
+        self.sources = sources
         self.apply = apply
         keyboardMode = keyboard
         updateMode(tools)
@@ -31,9 +36,9 @@ enum RingAction: Identifiable, Equatable {
     }
 
     func updateMode(_ tools: Bool) {
-        guard let source else { return }
+        guard !sources.isEmpty else { return }
         toolsMode = tools
-        actions = tools ? registry.tools(for: source).map(RingAction.tool) : registry.recipes(for: source).map { .format($0.format) }
+        actions = tools ? registry.tools(for: sources).map(RingAction.tool) : registry.recipes(for: sources).map { .format($0.format) }
         selectedIndex = keyboardMode && !actions.isEmpty ? 0 : nil
     }
 
@@ -149,7 +154,8 @@ struct RingView: View {
                                 .padding(.horizontal, 10).padding(.vertical, 3)
                                 .background(.regularMaterial, in: Capsule())
                         } else {
-                            Text(source.lastPathComponent).font(.system(size: 10, weight: .medium)).lineLimit(1).truncationMode(.middle).frame(maxWidth: 88)
+                            let title = model.sources.count > 1 ? "\(model.sources.count) files" : source.lastPathComponent
+                            Text(title).font(.system(size: 10, weight: .medium)).lineLimit(1).truncationMode(.middle).frame(maxWidth: 88)
                         }
                     }
                     .allowsHitTesting(false)

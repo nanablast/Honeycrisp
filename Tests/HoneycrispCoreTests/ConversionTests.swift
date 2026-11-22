@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import CoreGraphics
+import CoreText
 import ImageIO
 import UniformTypeIdentifiers
 import AVFoundation
@@ -251,5 +252,619 @@ struct ConversionTests {
         }
         await #expect(throws: CancellationError.self) { _ = try await task.value }
         #expect(!FileManager.default.fileExists(atPath: fixture.output.path))
+    }
+
+    @Test func animatedGIFResizeAndCropPreserveFramesAndDelays() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+        let gifURL = fixture.root.appendingPathComponent("anim.gif")
+        let delays: [Double] = [0.12, 0.24, 0.36]
+        let destination = try #require(CGImageDestinationCreateWithURL(
+            gifURL as CFURL, UTType.gif.identifier as CFString, delays.count, nil
+        ))
+        CGImageDestinationSetProperties(
+            destination,
+            [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 2]] as CFDictionary
+        )
+        for (index, delay) in delays.enumerated() {
+            let ctx = try #require(CGContext(
+                data: nil, width: 80, height: 40, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.setFillColor(CGColor(red: CGFloat(index) * 0.3 + 0.2, green: 0.4, blue: 0.8, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: 80, height: 40))
+            let frameImage = try #require(ctx.makeImage())
+            CGImageDestinationAddImage(
+                destination,
+                frameImage,
+                [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay]] as CFDictionary
+            )
+        }
+        #expect(CGImageDestinationFinalize(destination))
+
+        var resizeOptions = ConversionOptions()
+        resizeOptions.width = 40
+        resizeOptions.height = 20
+        let resized = try await ConversionService().convert(
+            .init(source: gifURL, format: .gif, tool: .resizeImage, options: resizeOptions),
+            in: fixture.output.appendingPathComponent("resized")
+        )
+        let resizedSource = try #require(CGImageSourceCreateWithURL(resized[0] as CFURL, nil))
+        #expect(CGImageSourceGetCount(resizedSource) == 3)
+        let containerProps = CGImageSourceCopyProperties(resizedSource, nil) as? [CFString: Any]
+        let containerGIF = containerProps?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+        #expect((containerGIF?[kCGImagePropertyGIFLoopCount] as? NSNumber)?.intValue == 2)
+        for (index, expectedDelay) in delays.enumerated() {
+            let frameImage = try #require(CGImageSourceCreateImageAtIndex(resizedSource, index, nil))
+            #expect(frameImage.width == 40 && frameImage.height == 20)
+            let props = CGImageSourceCopyPropertiesAtIndex(resizedSource, index, nil) as? [CFString: Any]
+            let gifProps = props?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+            let actualDelay = (gifProps?[kCGImagePropertyGIFDelayTime] as? Double) ?? 0
+            #expect(abs(actualDelay - expectedDelay) < 0.02)
+        }
+
+        var cropOptions = ConversionOptions()
+        cropOptions.crop = NormalizedCrop(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+        let cropped = try await ConversionService().convert(
+            .init(source: gifURL, format: .gif, tool: .cropImage, options: cropOptions),
+            in: fixture.output.appendingPathComponent("cropped")
+        )
+        let croppedSource = try #require(CGImageSourceCreateWithURL(cropped[0] as CFURL, nil))
+        #expect(CGImageSourceGetCount(croppedSource) == 3)
+        let croppedFrame = try #require(CGImageSourceCreateImageAtIndex(croppedSource, 1, nil))
+        #expect(croppedFrame.width == 40 && croppedFrame.height == 20)
+    }
+
+    @Test func videoFrameDurationFallbackAndTrimmedGIF() async throws {
+        #expect(VideoConverter.resolvedFrameDuration(nominalFrameRate: 0, minFrameDuration: .invalid) == CMTime(value: 1, timescale: 30))
+        #expect(VideoConverter.resolvedFrameDuration(nominalFrameRate: .nan, minFrameDuration: CMTime(value: 1, timescale: 24)) == CMTime(value: 1, timescale: 24))
+        #expect(VideoConverter.resolvedFrameDuration(nominalFrameRate: .infinity, minFrameDuration: .indefinite) == CMTime(value: 1, timescale: 30))
+        #expect(VideoConverter.resolvedFrameDuration(nominalFrameRate: 29.97, minFrameDuration: .invalid) == CMTime(value: 1, timescale: 30))
+        #expect(VideoConverter.resolvedFrameDuration(nominalFrameRate: 120, minFrameDuration: .invalid) == CMTime(value: 1, timescale: 120))
+
+        #expect(FileCategory.detect(URL(fileURLWithPath: "/tmp/a.avi")) == .video)
+        #expect(FileCategory.detect(URL(fileURLWithPath: "/tmp/b.mpg")) == .video)
+        #expect(FileCategory.detect(URL(fileURLWithPath: "/tmp/c.ts")) == .video)
+        #expect(FileCategory.detect(URL(fileURLWithPath: "/tmp/d.3gp")) == .video)
+        #expect(FileCategory.detect(URL(fileURLWithPath: "/tmp/e.aac")) == .audio)
+        #expect(FileCategory.detect(URL(fileURLWithPath: "/tmp/f.mkv")) == .other)
+
+        let fixture = try Fixture(); defer { fixture.clean() }
+        let source = try fixture.video()
+        var options = ConversionOptions()
+        options.trimStart = 0.2
+        options.trimEnd = 0.7
+        options.gifFrameRate = 10
+        let gif = try await ConversionService().convert(
+            .init(source: source, format: .gif, options: options),
+            in: fixture.output
+        )
+        let gifSource = try #require(CGImageSourceCreateWithURL(gif[0] as CFURL, nil))
+        let count = CGImageSourceGetCount(gifSource)
+        #expect(count >= 4 && count <= 6)
+    }
+
+    @Test func flacEncoderCompressesLosslesslyForMonoStereoAndShortClips() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+
+        // Test mono (4410 frames), stereo (10000 frames -> hits full 4096-frame + partial block), and short clip (120 frames)
+        let cases: [(name: String, channels: Int, frames: Int, checkRatio: Bool)] = [
+            ("mono", 1, 4410, true),
+            ("stereo", 2, 10000, true),
+            ("tiny", 1, 120, false)
+        ]
+
+        for entry in cases {
+            let wavURL = fixture.root.appendingPathComponent("\(entry.name).wav")
+            var expectedSamples: [Int16] = []
+            expectedSamples.reserveCapacity(entry.frames * entry.channels)
+            for frame in 0..<entry.frames {
+                let sample = Int16(sin(Double(frame) * 440 * 2 * .pi / 44100) * 14000)
+                for channel in 0..<entry.channels {
+                    let value = channel == 0 ? sample : Int16(sample / 2)
+                    expectedSamples.append(value)
+                }
+            }
+
+            var data = Data()
+            func ascii(_ s: String) { data.append(Data(s.utf8)) }
+            func u32(_ v: UInt32) { var l = v.littleEndian; withUnsafeBytes(of: &l) { data.append(contentsOf: $0) } }
+            func u16(_ v: UInt16) { var l = v.littleEndian; withUnsafeBytes(of: &l) { data.append(contentsOf: $0) } }
+            let byteRate = UInt32(44100 * entry.channels * 2)
+            let blockAlign = UInt16(entry.channels * 2)
+            let dataSize = UInt32(expectedSamples.count * 2)
+            ascii("RIFF"); u32(36 + dataSize); ascii("WAVEfmt "); u32(16); u16(1)
+            u16(UInt16(entry.channels)); u32(44100); u32(byteRate); u16(blockAlign); u16(16)
+            ascii("data"); u32(dataSize)
+            for s in expectedSamples { u16(UInt16(bitPattern: s)) }
+            try data.write(to: wavURL)
+
+            let outDir = fixture.output.appendingPathComponent(entry.name)
+            let flacOutputs = try await ConversionService().convert(.init(source: wavURL, format: .flac), in: outDir)
+            let flacURL = flacOutputs[0]
+            if entry.checkRatio {
+                let flacSize = (try flacURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                let wavSize = (try wavURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 1
+                #expect(Double(flacSize) < Double(wavSize) * 0.65, "\(entry.name) FLAC size \(flacSize) should compress well under WAV size \(wavSize)")
+            }
+
+            let audio = try AVAudioFile(
+                forReading: flacURL,
+                commonFormat: .pcmFormatInt16,
+                interleaved: true
+            )
+            #expect(audio.length == Int64(entry.frames))
+            let pcmBuffer = try #require(AVAudioPCMBuffer(
+                pcmFormat: audio.processingFormat,
+                frameCapacity: AVAudioFrameCount(entry.frames)
+            ))
+            try audio.read(into: pcmBuffer)
+            #expect(Int(pcmBuffer.frameLength) == entry.frames)
+            let channelData = try #require(pcmBuffer.int16ChannelData)
+            let decoded = Array(UnsafeBufferPointer(start: channelData[0], count: entry.frames * entry.channels))
+            #expect(decoded == expectedSamples)
+        }
+    }
+
+    @Test func textToPDFDecodesGB18030AndUTF16WithCJK() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+
+        let gb18030Encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        let gbURL = fixture.root.appendingPathComponent("gb18030.txt")
+        let gbText = "测试中文编码转换 PDF 输出"
+        try #require(gbText.data(using: gb18030Encoding)).write(to: gbURL)
+        let gbPDF = try await ConversionService().convert(
+            .init(source: gbURL, format: .pdf),
+            in: fixture.output.appendingPathComponent("gb")
+        )
+        let gbExtracted = PDFDocument(url: gbPDF[0])?.string ?? ""
+        #expect(gbExtracted.contains("测试中文编码转换"))
+
+        let utf16URL = fixture.root.appendingPathComponent("utf16le.txt")
+        let utf16Text = "UTF-16 文本：你好 Honeycrisp"
+        var utf16Bytes = Data([0xFF, 0xFE])
+        utf16Bytes.append(try #require(utf16Text.data(using: .utf16LittleEndian)))
+        try utf16Bytes.write(to: utf16URL)
+        let utf16PDF = try await ConversionService().convert(
+            .init(source: utf16URL, format: .pdf),
+            in: fixture.output.appendingPathComponent("utf16")
+        )
+        let utf16Extracted = PDFDocument(url: utf16PDF[0])?.string ?? ""
+        #expect(utf16Extracted.contains("Honeycrisp"))
+        #expect(utf16Extracted.contains("你好"))
+    }
+
+    @Test func archiveAllowsFilenameContainingLinkToWhileRejectingRealLinks() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+        let stage = fixture.root.appendingPathComponent("stage", isDirectory: true)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
+
+        let normalFile = stage.appendingPathComponent("my link to report.txt")
+        try "Safe report".write(to: normalFile, atomically: true, encoding: .utf8)
+
+        let validTar = fixture.root.appendingPathComponent("safe.tar")
+        _ = try await SystemProcess.run("/usr/bin/tar", ["-cf", validTar.path, "-C", stage.path, normalFile.lastPathComponent], cwd: fixture.root)
+        let extracted = try await ConversionService().convert(
+            .init(source: validTar, format: .extract),
+            in: fixture.output.appendingPathComponent("safe-out")
+        )
+        #expect(try String(contentsOf: extracted[0].appendingPathComponent("my link to report.txt"), encoding: .utf8) == "Safe report")
+
+        let symlink = stage.appendingPathComponent("sym.txt")
+        try FileManager.default.createSymbolicLink(atPath: symlink.path, withDestinationPath: normalFile.lastPathComponent)
+        let symTar = fixture.root.appendingPathComponent("sym.tar")
+        _ = try await SystemProcess.run("/usr/bin/tar", ["-cf", symTar.path, "-C", stage.path, symlink.lastPathComponent], cwd: fixture.root)
+        await #expect(throws: ConversionError.self) {
+            _ = try await ConversionService().convert(
+                .init(source: symTar, format: .extract),
+                in: fixture.output.appendingPathComponent("sym-out")
+            )
+        }
+
+        let hardlink = stage.appendingPathComponent("hard.txt")
+        try FileManager.default.linkItem(at: normalFile, to: hardlink)
+        let hardTar = fixture.root.appendingPathComponent("hard.tar")
+        _ = try await SystemProcess.run("/usr/bin/tar", ["-cf", hardTar.path, "-C", stage.path, normalFile.lastPathComponent, hardlink.lastPathComponent], cwd: fixture.root)
+        await #expect(throws: ConversionError.self) {
+            _ = try await ConversionService().convert(
+                .init(source: hardTar, format: .extract),
+                in: fixture.output.appendingPathComponent("hard-out")
+            )
+        }
+    }
+
+    @Test func markdownToPDFRendersFormattedElementsAndPreservesText() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+        _ = try fixture.image(width: 120, height: 60) // creates apple.png beside markdown source
+
+        let md = """
+        ---
+        title: Honeycrisp Notes
+        author: Test
+        ---
+
+        # Heading One 标题一
+
+        ## Heading Two 二级标题
+
+        Paragraph with **bold**, *italic*, ~~strike~~, `inlineCode`, and [Honeycrisp](https://example.com).
+
+        - Bullet item
+          - Nested bullet
+        1. Ordered first
+        2. Ordered second
+        - [x] Finished task
+        - [ ] Open task
+
+        > Quoted line with **emphasis**.
+
+        ```swift
+        let answer = 42
+
+        print(answer)
+        ```
+
+        | Column A | Column B |
+        | :--- | ---: |
+        | Alpha | 100 |
+        | 中文单元格 | 200 |
+
+        ---
+
+        ![Apple sample](apple.png)
+        """
+        let mdURL = fixture.root.appendingPathComponent("notes.md")
+        try md.write(to: mdURL, atomically: true, encoding: .utf8)
+
+        let outputs = try await ConversionService().convert(.init(source: mdURL, format: .pdf), in: fixture.output)
+        let pdfURL = outputs[0]
+        let doc = try #require(PDFDocument(url: pdfURL))
+        #expect(doc.pageCount >= 1)
+
+        let fullText = (0..<doc.pageCount).compactMap { doc.page(at: $0)?.string }.joined(separator: "\n")
+        #expect(fullText.contains("Heading One 标题一"))
+        #expect(fullText.contains("Heading Two 二级标题"))
+        #expect(fullText.contains("bold"))
+        #expect(fullText.contains("inlineCode"))
+        #expect(fullText.contains("Bullet item"))
+        #expect(fullText.contains("Ordered second"))
+        #expect(fullText.contains("Finished task"))
+        #expect(fullText.contains("Quoted line"))
+        #expect(fullText.contains("let answer = 42"))
+        #expect(fullText.contains("中文单元格"))
+        #expect(!fullText.contains("# Heading One"))
+        #expect(!fullText.contains("**bold**"))
+        #expect(!fullText.contains("```swift"))
+        #expect(!fullText.contains("| :---"))
+        #expect(!fullText.contains("title: Honeycrisp Notes"))
+
+        let page0 = try #require(doc.page(at: 0))
+        let hasLink = page0.annotations.contains { $0.url?.absoluteString == "https://example.com" }
+        #expect(hasLink)
+
+        // Verify page actually rendered visible non-white pixels (image, code box, text, etc.)
+        let thumb = page0.thumbnail(of: CGSize(width: 120, height: 170), for: .mediaBox)
+        let cg = try #require(thumb.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let dataProvider = try #require(cg.dataProvider)
+        let pixelData = try #require(dataProvider.data) as Data
+        let hasNonWhite = pixelData.contains { $0 < 245 }
+        #expect(hasNonWhite)
+    }
+
+    @Test func markdownToPDFPaginatesLongTableWithRepeatedHeader() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+        var lines: [String] = [
+            "# Long Table Report",
+            "",
+            "| ItemKey | Description |",
+            "| :--- | :--- |"
+        ]
+        for row in 1...48 {
+            lines.append("| RowKey-\(row) | Detailed description line number \(row) with enough content to fill table height cleanly |")
+        }
+        lines.append("")
+        lines.append("```")
+        for line in 1...12 {
+            lines.append("code line \(line)")
+        }
+        lines.append("```")
+
+        let mdURL = fixture.root.appendingPathComponent("long.md")
+        try lines.joined(separator: "\n").write(to: mdURL, atomically: true, encoding: .utf8)
+
+        let outputs = try await ConversionService().convert(.init(source: mdURL, format: .pdf), in: fixture.output)
+        let doc = try #require(PDFDocument(url: outputs[0]))
+        #expect(doc.pageCount >= 2)
+        let page0Text = doc.page(at: 0)?.string ?? ""
+        let page1Text = doc.page(at: 1)?.string ?? ""
+        #expect(page0Text.contains("ItemKey"))
+        #expect(page1Text.contains("ItemKey"))
+        #expect(page1Text.contains("RowKey-48") || (doc.pageCount >= 3 && (doc.page(at: 2)?.string ?? "").contains("RowKey-48")))
+    }
+
+    @Test func markdownExtensionAndGB18030MarkdownDecodeCleanly() async throws {
+        let url = URL(fileURLWithPath: "/tmp/readme.markdown")
+        #expect(FileCategory.detect(url) == .text)
+
+        let fixture = try Fixture(); defer { fixture.clean() }
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        let mdURL = fixture.root.appendingPathComponent("chinese.markdown")
+        let mdText = "# 中文文档\n\n- 第一条 **加粗内容**\n- 第二条 `代码示例`"
+        try #require(mdText.data(using: gb18030)).write(to: mdURL)
+
+        let outputs = try await ConversionService().convert(.init(source: mdURL, format: .pdf), in: fixture.output)
+        let doc = try #require(PDFDocument(url: outputs[0]))
+        let text = doc.page(at: 0)?.string ?? ""
+        #expect(text.contains("中文文档"))
+        #expect(text.contains("加粗内容"))
+        #expect(text.contains("代码示例"))
+        #expect(!text.contains("# 中文文档"))
+    }
+
+    @Test func csvToPDFRendersTableWithQuotesMultilineCellsAndRepeatedHeader() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+        var lines: [String] = [
+            "Product,Description,Price,Change",
+            "\"Apple, Red\",\"12\"\" Display\",\"$1,299.00\",12.5%",
+            "\"笔记 Note\",\"Line 1\nLine 2\",¥500,-3.2%"
+        ]
+        for row in 3...48 {
+            lines.append("\"Item \(row)\",\"Detail description number \(row) with long text wrap\",\((Double(row) * 10.5)),\(row)%")
+        }
+        let csvURL = fixture.root.appendingPathComponent("sales.csv")
+        try ("\u{FEFF}" + lines.joined(separator: "\r\n")).write(to: csvURL, atomically: true, encoding: .utf8)
+
+        let outputs = try await ConversionService().convert(.init(source: csvURL, format: .pdf), in: fixture.output)
+        let doc = try #require(PDFDocument(url: outputs[0]))
+        #expect(doc.pageCount >= 2)
+
+        let page0 = try #require(doc.page(at: 0))
+        let bounds = page0.bounds(for: .mediaBox)
+        #expect(bounds.width < bounds.height) // Portrait A4 for 4 columns
+
+        let page0Text = page0.string ?? ""
+        let page1Text = doc.page(at: 1)?.string ?? ""
+        #expect(page0Text.contains("Product"))
+        #expect(page1Text.contains("Product")) // Repeated header row on page 2
+        #expect(page0Text.contains("Apple, Red"))
+        #expect(page0Text.contains("12\" Display"))
+        #expect(page0Text.contains("Line 1"))
+        #expect(page0Text.contains("Line 2"))
+        #expect(!page0Text.contains("\"\""))
+    }
+
+    @Test func wideCSVUsesLandscapeA4AndSupportsGB18030AndTSV() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        let wideCSV = """
+        编号,名称,部门,地区,季度一,季度二,备注
+        001,水果转换器,研发部,上海,1200,1500,核心产品
+        002,剪贴板工具,效率组,北京,980,1100,桌面应用
+        """
+        let csvURL = fixture.root.appendingPathComponent("wide.csv")
+        try #require(wideCSV.data(using: gb18030)).write(to: csvURL)
+
+        let outputs = try await ConversionService().convert(.init(source: csvURL, format: .pdf), in: fixture.output.appendingPathComponent("wide"))
+        let doc = try #require(PDFDocument(url: outputs[0]))
+        let page0 = try #require(doc.page(at: 0))
+        let bounds = page0.bounds(for: .mediaBox)
+        #expect(bounds.width > bounds.height) // Landscape A4 for 7 columns
+        let text = page0.string ?? ""
+        #expect(text.contains("水果转换器"))
+        #expect(text.contains("核心产品"))
+
+        let tsvURL = fixture.root.appendingPathComponent("metrics.tsv")
+        #expect(FileCategory.detect(tsvURL) == .text)
+        try "Key\tValue\tPercent\nRequests\t12040\t99.5%\nErrors\t12\t0.1%".write(to: tsvURL, atomically: true, encoding: .utf8)
+        let tsvOutputs = try await ConversionService().convert(.init(source: tsvURL, format: .pdf), in: fixture.output.appendingPathComponent("tsv"))
+        let tsvDoc = try #require(PDFDocument(url: tsvOutputs[0]))
+        let tsvText = tsvDoc.page(at: 0)?.string ?? ""
+        #expect(tsvText.contains("Requests"))
+        #expect(tsvText.contains("12040"))
+    }
+
+    @Test func multiFileBatchImagesCombinedPDFMergePDFAndArchive() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+        let img1 = try fixture.image(width: 80, height: 40)
+        let img2 = fixture.root.appendingPathComponent("second.png")
+        try FileManager.default.copyItem(at: img1, to: img2)
+
+        let registry = FormatRegistry()
+        let multiImageRecipes = registry.recipes(for: [img1, img2]).map(\.format)
+        #expect(multiImageRecipes.contains(.pdf) && multiImageRecipes.contains(.jpg) && multiImageRecipes.contains(.zip) && !multiImageRecipes.contains(.png))
+
+        // 1. Batch 2 PNGs -> 2 JPGs
+        let batchJPGs = try await ConversionService().convert(
+            .init(sources: [img1, img2], format: .jpg),
+            in: fixture.output.appendingPathComponent("batch-jpg")
+        )
+        #expect(batchJPGs.count == 2)
+        #expect(batchJPGs.allSatisfy { $0.pathExtension.lowercased() == "jpg" && FileManager.default.fileExists(atPath: $0.path) })
+
+        // 2. Multi-image combined PDF (2 pages)
+        let combinedPDF = try await ConversionService().convert(
+            .init(sources: [img1, img2], format: .pdf),
+            in: fixture.output.appendingPathComponent("combined-pdf")
+        )
+        #expect(combinedPDF.count == 1)
+        #expect(PDFDocument(url: combinedPDF[0])?.pageCount == 2)
+
+        // 3. Implicit multi-PDF merge (no .mergePDF tool required when dropping multiple PDFs)
+        let pdf1 = try fixture.pdf(pages: 2)
+        let pdf2 = fixture.root.appendingPathComponent("document2.pdf")
+        try FileManager.default.copyItem(at: pdf1, to: pdf2)
+        let mergedPDF = try await ConversionService().convert(
+            .init(sources: [pdf1, pdf2], format: .pdf),
+            in: fixture.output.appendingPathComponent("implicit-merge")
+        )
+        #expect(mergedPDF.count == 1)
+        #expect(PDFDocument(url: mergedPDF[0])?.pageCount == 4)
+
+        // 4. Multi-file ZIP archive bundles all files
+        let note = fixture.root.appendingPathComponent("note.txt")
+        try "hello zip".write(to: note, atomically: true, encoding: .utf8)
+        let zipped = try await ConversionService().convert(
+            .init(sources: [img1, note], format: .zip),
+            in: fixture.output.appendingPathComponent("multi-zip")
+        )
+        let extracted = try await ConversionService().convert(
+            .init(source: zipped[0], format: .extract),
+            in: fixture.output.appendingPathComponent("multi-unzip")
+        )
+        let unzippedSubpaths = try FileManager.default.subpathsOfDirectory(atPath: extracted[0].path)
+        #expect(unzippedSubpaths.contains(where: { $0.hasSuffix("apple.png") }))
+        #expect(unzippedSubpaths.contains(where: { $0.hasSuffix("note.txt") }))
+    }
+
+    @Test func visionOCRRecognizesImageAndScannedPDF() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+        let width = 480, height = 140
+        let ctx = try #require(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let font = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 38, nil)
+        let attr = NSAttributedString(string: "HONEYCRISP OCR 2026", attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1)
+        ])
+        ctx.textPosition = CGPoint(x: 24, y: 52)
+        CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+        let textImage = try #require(ctx.makeImage())
+
+        let pngURL = fixture.root.appendingPathComponent("ocr-sample.png")
+        try ImageConverter.write(textImage, to: pngURL, format: .png)
+
+        // 1. Image -> TXT via Vision OCR
+        let txtFromImage = try await ConversionService().convert(
+            .init(source: pngURL, format: .txt),
+            in: fixture.output.appendingPathComponent("ocr-img")
+        )
+        let imageOCRText = try String(contentsOf: txtFromImage[0], encoding: .utf8)
+        #expect(imageOCRText.uppercased().contains("HONEYCRISP"))
+        #expect(imageOCRText.contains("2026"))
+
+        // 2. Image-only scanned PDF -> TXT via Vision OCR fallback
+        let scannedPDF = try await ConversionService().convert(
+            .init(source: pngURL, format: .pdf),
+            in: fixture.output.appendingPathComponent("scanned-pdf")
+        )
+        let scannedPageText = (PDFDocument(url: scannedPDF[0])?.page(at: 0)?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(scannedPageText.isEmpty)
+
+        let txtFromScannedPDF = try await ConversionService().convert(
+            .init(source: scannedPDF[0], format: .txt),
+            in: fixture.output.appendingPathComponent("ocr-pdf")
+        )
+        let pdfOCRText = try String(contentsOf: txtFromScannedPDF[0], encoding: .utf8)
+        #expect(pdfOCRText.uppercased().contains("HONEYCRISP"))
+        #expect(pdfOCRText.contains("2026"))
+    }
+
+    @Test func imageCompressHEICRotateFlipAndStripEXIF() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+        let basePNG = try fixture.image(width: 120, height: 60)
+        let cg = try await ImageConverter.loadImage(basePNG)
+
+        let gpsJPG = fixture.root.appendingPathComponent("with-gps.jpg")
+        let dest = try #require(CGImageDestinationCreateWithURL(gpsJPG as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        let gpsProps: [CFString: Any] = [
+            kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 31.23, kCGImagePropertyGPSLongitude: 121.47]
+        ]
+        CGImageDestinationAddImage(dest, cg, gpsProps as CFDictionary)
+        #expect(CGImageDestinationFinalize(dest))
+
+        var transformOptions = ConversionOptions()
+        transformOptions.rotationDegrees = 90
+        transformOptions.flipHorizontal = true
+        transformOptions.stripMetadata = true
+        let transformed = try await ConversionService().convert(
+            .init(source: gpsJPG, format: .jpg, tool: .transformImage, options: transformOptions),
+            in: fixture.output.appendingPathComponent("transformed")
+        )
+        let outSource = try #require(CGImageSourceCreateWithURL(transformed[0] as CFURL, nil))
+        let outProps = CGImageSourceCopyPropertiesAtIndex(outSource, 0, nil) as? [CFString: Any]
+        #expect(outProps?[kCGImagePropertyGPSDictionary] == nil)
+        let decodedTransformed = try await ImageConverter.loadImage(transformed[0])
+        #expect(decodedTransformed.width == 60 && decodedTransformed.height == 120)
+
+        var compressOptions = ConversionOptions()
+        compressOptions.quality = 0.65
+        compressOptions.stripMetadata = true
+        let heic = try await ConversionService().convert(
+            .init(source: gpsJPG, format: .heic, tool: .compressImage, options: compressOptions),
+            in: fixture.output.appendingPathComponent("heic")
+        )
+        let decodedHEIC = try await ImageConverter.loadImage(heic[0])
+        #expect(decodedHEIC.width == 120 && decodedHEIC.height == 60)
+    }
+
+    @Test func videoCompressAndAudioTrim() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+        let video = try fixture.video()
+        var videoOptions = ConversionOptions()
+        videoOptions.videoResolution = .p720
+        let compressedVideo = try await ConversionService().convert(
+            .init(source: video, format: .mp4, tool: .compressVideo, options: videoOptions),
+            in: fixture.output.appendingPathComponent("vid-compress")
+        )
+        let compressedDuration = try await AVURLAsset(url: compressedVideo[0]).load(.duration).seconds
+        #expect(compressedDuration > 1.0)
+
+        let wav = try fixture.wav() // 4410 frames = 0.1s
+        var trimOptions = ConversionOptions()
+        trimOptions.trimStart = 0.02
+        trimOptions.trimEnd = 0.07
+        let trimmedFLAC = try await ConversionService().convert(
+            .init(source: wav, format: .flac, tool: .trimAudio, options: trimOptions),
+            in: fixture.output.appendingPathComponent("trim-flac")
+        )
+        let flacFile = try AVAudioFile(forReading: trimmedFLAC[0])
+        #expect(flacFile.length >= 2000 && flacFile.length <= 2400)
+
+        let trimmedWAV = try await ConversionService().convert(
+            .init(source: wav, format: .wav, tool: .trimAudio, options: trimOptions),
+            in: fixture.output.appendingPathComponent("trim-wav")
+        )
+        let wavFile = try AVAudioFile(forReading: trimmedWAV[0])
+        #expect(wavFile.length >= 2000 && wavFile.length <= 2400)
+    }
+
+    @Test func pdfCompressAndPageRotateDelete() async throws {
+        let fixture = try Fixture(); defer { fixture.clean() }
+        let pdf = try fixture.pdf(pages: 3)
+
+        var compressOptions = ConversionOptions()
+        compressOptions.pdfCompressionDPI = 96
+        compressOptions.quality = 0.6
+        let compressed = try await ConversionService().convert(
+            .init(source: pdf, format: .pdf, tool: .compressPDF, options: compressOptions),
+            in: fixture.output.appendingPathComponent("pdf-compress")
+        )
+        #expect(PDFDocument(url: compressed[0])?.pageCount == 3)
+
+        var editOptions = ConversionOptions()
+        editOptions.pages = [2, 0]
+        editOptions.pdfRotationDegrees = 90
+        let edited = try await ConversionService().convert(
+            .init(source: pdf, format: .pdf, tool: .editPDFPages, options: editOptions),
+            in: fixture.output.appendingPathComponent("pdf-edit")
+        )
+        let editedDoc = try #require(PDFDocument(url: edited[0]))
+        #expect(editedDoc.pageCount == 2)
+        #expect(editedDoc.page(at: 0)?.rotation == 90)
+    }
+
+    @Test func configFilesDetectedAsTextAndConvertToPDF() async throws {
+        for ext in ["json", "yaml", "yml", "xml"] {
+            #expect(FileCategory.detect(URL(fileURLWithPath: "/tmp/sample.\(ext)")) == .text)
+        }
+        let fixture = try Fixture(); defer { fixture.clean() }
+        let jsonURL = fixture.root.appendingPathComponent("config.json")
+        try "{\n  \"app\": \"Honeycrisp\",\n  \"version\": 2\n}".write(to: jsonURL, atomically: true, encoding: .utf8)
+        let outputs = try await ConversionService().convert(.init(source: jsonURL, format: .pdf), in: fixture.output)
+        let text = PDFDocument(url: outputs[0])?.string ?? ""
+        #expect(text.contains("Honeycrisp"))
     }
 }

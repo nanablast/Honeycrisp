@@ -93,6 +93,50 @@ import HoneycrispCore
         #expect(ToolEditorView.time(.infinity) == "—")
     }
 
+    @Test func trimVideoToGIFAndTrimAudioSubmitProperRequests() async throws {
+        _ = NSApplication.shared
+        let videoModel = ToolModel(tool: .trimVideo, origin: .init(urls: [video], screenPoint: .zero))
+        defer { videoModel.close() }
+        await videoModel.loadTask?.value
+        var videoRequest: ConversionRequest?
+        videoModel.apply = { videoRequest = $0 }
+        videoModel.trimOutputFormat = .gif
+        videoModel.gifFrameRate = 10
+        videoModel.setTrimStart(0.1)
+        videoModel.setTrimEnd(0.6)
+        videoModel.submit()
+        let gifReq = try #require(videoRequest)
+        #expect(gifReq.format == .gif)
+        #expect(gifReq.tool == .trimVideo)
+        #expect(gifReq.options.gifFrameRate == 10)
+
+        let wavURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Honeycrisp-audio-tool-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+        let frames = 4410
+        var wavData = Data()
+        func ascii(_ s: String) { wavData.append(Data(s.utf8)) }
+        func u32(_ v: UInt32) { var l = v.littleEndian; withUnsafeBytes(of: &l) { wavData.append(contentsOf: $0) } }
+        func u16(_ v: UInt16) { var l = v.littleEndian; withUnsafeBytes(of: &l) { wavData.append(contentsOf: $0) } }
+        ascii("RIFF"); u32(UInt32(36 + frames * 2)); ascii("WAVEfmt "); u32(16); u16(1); u16(1)
+        u32(44100); u32(88200); u16(2); u16(16); ascii("data"); u32(UInt32(frames * 2))
+        wavData.append(Data(repeating: 0, count: frames * 2))
+        try wavData.write(to: wavURL)
+
+        let audioModel = ToolModel(tool: .trimAudio, origin: .init(urls: [wavURL], screenPoint: .zero))
+        defer { audioModel.close() }
+        await audioModel.loadTask?.value
+        #expect(!audioModel.loading && !audioModel.loadFailed)
+        #expect(audioModel.duration > 0.08)
+
+        var audioRequest: ConversionRequest?
+        audioModel.apply = { audioRequest = $0 }
+        audioModel.submit()
+        let trimAudioReq = try #require(audioRequest)
+        #expect(trimAudioReq.tool == .trimAudio)
+        #expect(trimAudioReq.format == .wav)
+    }
+
     private func descendant<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
         if let match = view as? T { return match }
         for child in view.subviews { if let found = descendant(type, in: child) { return found } }

@@ -32,6 +32,16 @@ import HoneycrispCore
     @Published private(set) var loadFailed = false
     @Published var error: String?
     @Published var codec = VideoCodec.h264
+    @Published var compressFormat: OutputFormat = .jpg
+    @Published var stripMetadata = true
+    @Published var rotationDegrees = 0
+    @Published var flipHorizontal = false
+    @Published var flipVertical = false
+    @Published var trimOutputFormat: OutputFormat = .mp4
+    @Published var gifFrameRate = 12
+    @Published var gifMaxDimension = 720
+    @Published var videoResolution: VideoResolution = .p1080
+    @Published var pdfCompressionDPI = 144
     var player: AVPlayer?
     var apply: ((ConversionRequest) -> Void)?
     var dismiss: (() -> Void)?
@@ -56,6 +66,9 @@ import HoneycrispCore
         do {
             switch FileCategory.detect(source) {
             case .image:
+                if tool == .compressImage {
+                    compressFormat = OutputFormat.matching(source) == .heic ? .heic : .jpg
+                }
                 let image = try await ImageConverter.loadImage(source)
                 dimensions = CGSize(width: image.width, height: image.height)
                 preview = NSImage(cgImage: image, size: dimensions)
@@ -75,6 +88,7 @@ import HoneycrispCore
                 trimEnd = loadedDuration
                 dimensions = CGSize(width: abs(bounds.width), height: abs(bounds.height))
                 if tool == .trimVideo {
+                    trimOutputFormat = OutputFormat.matching(source) == .mov ? .mov : .mp4
                     let rate = (try? await track.load(.nominalFrameRate)) ?? 30
                     try Task.checkCancellation()
                     trimFrameInterval = min(duration, rate.isFinite && rate > 0 ? 1 / Double(rate) : 1.0 / 30)
@@ -90,7 +104,23 @@ import HoneycrispCore
                     try Task.checkCancellation()
                     preview = NSImage(cgImage: frame.image, size: dimensions)
                 }
+            case .audio:
+                let asset = AVURLAsset(url: source)
+                let loadedDuration = try await asset.load(.duration).seconds
+                guard loadedDuration.isFinite, loadedDuration > 0 else {
+                    throw ConversionError.invalidInput("This audio file has no playable duration.")
+                }
+                try Task.checkCancellation()
+                duration = loadedDuration
+                trimEnd = loadedDuration
+                trimFrameInterval = min(duration, 0.05)
+                let playback = TrimPlayback(asset: asset, duration: duration, frameInterval: trimFrameInterval)
+                trimPlayback = playback
+                player = playback.player
             case .pdf:
+                if tool == .compressPDF {
+                    quality = 0.72
+                }
                 guard let document = PDFDocument(url: source), !document.isLocked else { throw ConversionError.invalidInput("Unlock this PDF before editing it.") }
                 pageCount = document.pageCount
                 preview = document.page(at: 0)?.thumbnail(of: CGSize(width: 320, height: 320), for: .mediaBox)
@@ -180,7 +210,9 @@ import HoneycrispCore
         options.quality = quality; options.codec = codec
         var format = OutputFormat.matching(source) ?? .png
         switch tool {
-        case .compressImage: format = .jpg
+        case .compressImage:
+            format = compressFormat == .heic && FormatRegistry().writableImages.contains(.heic) ? .heic : .jpg
+            options.stripMetadata = stripMetadata
         case .resizeImage:
             guard let w = Int(width), let h = Int(height), w > 0, h > 0, w <= 32768, h <= 32768, Int64(w) * Int64(h) <= 160_000_000 else { error = "Enter positive dimensions under 32,768 px and 160 megapixels."; return }
             options.width = w; options.height = h
@@ -188,11 +220,30 @@ import HoneycrispCore
         case .cropImage:
             options.crop = crop
             if !FormatRegistry().writableImages.contains(format) { format = .png }
+        case .transformImage:
+            options.rotationDegrees = rotationDegrees
+            options.flipHorizontal = flipHorizontal
+            options.flipVertical = flipVertical
+            options.stripMetadata = stripMetadata
+            if !FormatRegistry().writableImages.contains(format) { format = .png }
         case .trimVideo:
             guard trimStart.isFinite, trimEnd.isFinite, trimStart >= 0, trimEnd <= duration + 0.01, trimEnd > trimStart else { error = "The end must be after the start, inside the video."; return }
             options.trimStart = trimStart; options.trimEnd = trimEnd
-            format = format == .mov ? .mov : .mp4
+            if trimOutputFormat == .gif {
+                guard trimEnd - trimStart <= 60 else { error = "GIF export supports up to 60 seconds."; return }
+                options.gifFrameRate = gifFrameRate
+                options.gifMaxDimension = gifMaxDimension
+            }
+            format = trimOutputFormat
         case .cropVideo: options.crop = crop; format = format == .mov ? .mov : .mp4
+        case .compressVideo:
+            options.videoResolution = videoResolution
+            format = format == .mov ? .mov : .mp4
+        case .trimAudio:
+            guard trimStart.isFinite, trimEnd.isFinite, trimStart >= 0, trimEnd <= duration + 0.01, trimEnd > trimStart else { error = "The end must be after the start, inside the audio."; return }
+            options.trimStart = trimStart; options.trimEnd = trimEnd
+            let audioFormat = OutputFormat.matching(source)
+            format = (audioFormat?.isAudio == true ? audioFormat : nil) ?? .m4a
         case .mergePDF:
             guard mergeFiles.count >= 2 else { error = "Add at least two PDFs to merge."; return }
             apply?(ConversionRequest(sources: mergeFiles, format: .pdf, tool: tool, options: options)); return
@@ -200,8 +251,17 @@ import HoneycrispCore
             do { options.pages = try FileUtilities.parsePages(pages, pageCount: pageCount) }
             catch { self.error = error.localizedDescription; return }
             format = .pdf
+        case .compressPDF:
+            options.pdfCompressionDPI = pdfCompressionDPI
+            format = .pdf
+        case .editPDFPages:
+            do { options.pages = try FileUtilities.parsePages(pages, pageCount: pageCount) }
+            catch { self.error = error.localizedDescription; return }
+            options.pdfRotationDegrees = rotationDegrees
+            format = .pdf
         }
-        apply?(ConversionRequest(source: source, format: format, tool: tool, options: options))
+        let targetSources = origin.urls.count > 1 && [.compressImage, .resizeImage, .transformImage].contains(tool) ? origin.urls : [source]
+        apply?(ConversionRequest(sources: targetSources, format: format, tool: tool, options: options))
     }
 
     func stopPreview() {
@@ -234,6 +294,22 @@ struct ToolEditorView: View {
                 } else if model.tool == .cropImage || model.tool == .cropVideo {
                     CropPreview(image: model.preview, dimensions: model.dimensions, crop: $model.crop, aspectLocked: model.aspect != "Freeform")
                         .frame(height: 190)
+                } else if model.tool == .trimAudio {
+                    HStack(spacing: 12) {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 28, weight: .medium))
+                            .foregroundStyle(HoneycrispStyle.orange)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(model.source.lastPathComponent)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1).truncationMode(.middle)
+                            Text("Duration: \(Self.time(model.duration))")
+                                .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                        Spacer()
+                    }
+                    .padding(12)
+                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
                 } else if let image = model.preview {
                     Image(nsImage: image).resizable().scaledToFit().frame(height: model.tool == .mergePDF ? 85 : 150)
                         .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
@@ -248,7 +324,8 @@ struct ToolEditorView: View {
             }.padding(20)
             Divider().opacity(0.55)
             HStack {
-                Text(model.source.lastPathComponent).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Text(model.origin.urls.count > 1 ? "\(model.origin.urls.count) files" : model.source.lastPathComponent)
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 10)
                 Button("Apply") { model.submit() }.buttonStyle(AccentButtonStyle()).keyboardShortcut(.defaultAction).disabled(model.loading || model.loadFailed)
             }.padding(.horizontal, 18).padding(.vertical, 13)
@@ -263,12 +340,21 @@ struct ToolEditorView: View {
     @ViewBuilder private var controls: some View {
         switch model.tool {
         case .compressImage:
+            Picker("Format", selection: $model.compressFormat) {
+                Text("JPEG · Universal").tag(OutputFormat.jpg)
+                if FormatRegistry().writableImages.contains(.heic) {
+                    Text("HEIC · Smaller & Alpha").tag(OutputFormat.heic)
+                }
+            }.font(.system(size: 12))
             HStack { Text("Quality"); Spacer(); Text("\(Int(model.quality * 100))%").foregroundStyle(.secondary).monospacedDigit() }
                 .font(.system(size: 12))
-            Slider(value: $model.quality, in: 0.1...1).accessibilityLabel("JPEG quality")
+            Slider(value: $model.quality, in: 0.1...1).accessibilityLabel("Compression quality")
             HStack { Text("Smaller file"); Spacer(); Text("More detail") }.font(.system(size: 10)).foregroundStyle(.secondary)
-            Text("Creates a JPEG copy. Transparent areas become white.")
-                .font(.system(size: 11)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            Toggle("Strip EXIF & GPS metadata", isOn: $model.stripMetadata).toggleStyle(.checkbox).font(.system(size: 12))
+            if model.compressFormat == .jpg {
+                Text("JPEG flattens transparent areas to white.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            }
             Label("Original: \(model.sourceSize)", systemImage: "doc").font(.system(size: 11)).foregroundStyle(.secondary)
         case .resizeImage:
             HStack(spacing: 12) {
@@ -292,14 +378,79 @@ struct ToolEditorView: View {
             cropSlider("Width", value: Binding(get: { model.crop.width }, set: { model.setCropWidth($0) }))
             cropSlider("Height", value: Binding(get: { model.crop.height }, set: { model.setCropHeight($0) }))
             Text("Drag the selection to move it.").font(.system(size: 10)).foregroundStyle(.secondary)
+        case .transformImage:
+            Picker("Rotate", selection: $model.rotationDegrees) {
+                Text("None").tag(0)
+                Text("90° CW").tag(90)
+                Text("180°").tag(180)
+                Text("270° CW").tag(270)
+            }.font(.system(size: 12))
+            HStack(spacing: 16) {
+                Toggle("Flip horizontal", isOn: $model.flipHorizontal).toggleStyle(.checkbox).font(.system(size: 12))
+                Toggle("Flip vertical", isOn: $model.flipVertical).toggleStyle(.checkbox).font(.system(size: 12))
+            }
+            Toggle("Strip EXIF & GPS metadata", isOn: $model.stripMetadata).toggleStyle(.checkbox).font(.system(size: 12))
         case .trimVideo:
             if let playback = model.trimPlayback { TrimControls(model: model, playback: playback) }
+            Picker("Export", selection: $model.trimOutputFormat) {
+                Text("MP4").tag(OutputFormat.mp4)
+                Text("MOV").tag(OutputFormat.mov)
+                Text("GIF").tag(OutputFormat.gif)
+            }.font(.system(size: 12))
+            if model.trimOutputFormat == .gif {
+                HStack(spacing: 12) {
+                    Picker("FPS", selection: $model.gifFrameRate) {
+                        Text("10 fps").tag(10)
+                        Text("12 fps").tag(12)
+                        Text("15 fps").tag(15)
+                        Text("24 fps").tag(24)
+                    }
+                    Picker("Size", selection: $model.gifMaxDimension) {
+                        Text("480p").tag(480)
+                        Text("720p").tag(720)
+                        Text("1080p").tag(1080)
+                    }
+                }.font(.system(size: 12))
+            } else {
+                Picker("Codec", selection: $model.codec) { Text("H.264").tag(VideoCodec.h264); Text("HEVC").tag(VideoCodec.hevc) }
+                    .font(.system(size: 12))
+            }
+        case .compressVideo:
+            Picker("Resolution", selection: $model.videoResolution) {
+                Text("Keep original").tag(VideoResolution.original)
+                Text("1080p HD").tag(VideoResolution.p1080)
+                Text("720p Compact").tag(VideoResolution.p720)
+            }.font(.system(size: 12))
             Picker("Codec", selection: $model.codec) { Text("H.264").tag(VideoCodec.h264); Text("HEVC").tag(VideoCodec.hevc) }
                 .font(.system(size: 12))
+            Label("Original: \(model.sourceSize)", systemImage: "film").font(.system(size: 11)).foregroundStyle(.secondary)
+        case .trimAudio:
+            if let playback = model.trimPlayback { TrimControls(model: model, playback: playback) }
         case .splitPDF:
             HStack { Text("Pages"); Spacer(); Text("\(model.pageCount) total").foregroundStyle(.secondary) }.font(.system(size: 12))
             TextField("All pages, or 1, 3-5", text: $model.pages).textFieldStyle(.roundedBorder).accessibilityLabel("Pages to split")
             Text("Creates a separate PDF for each selected page. Leave empty to split every page.")
+                .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        case .compressPDF:
+            Picker("Resolution", selection: $model.pdfCompressionDPI) {
+                Text("96 DPI · Smallest").tag(96)
+                Text("144 DPI · Balanced").tag(144)
+                Text("200 DPI · Sharp").tag(200)
+            }.font(.system(size: 12))
+            HStack { Text("Quality"); Spacer(); Text("\(Int(model.quality * 100))%").foregroundStyle(.secondary).monospacedDigit() }
+                .font(.system(size: 12))
+            Slider(value: $model.quality, in: 0.2...0.95).accessibilityLabel("PDF image quality")
+            Label("\(model.pageCount) page(s) · \(model.sourceSize)", systemImage: "doc.richtext").font(.system(size: 11)).foregroundStyle(.secondary)
+        case .editPDFPages:
+            HStack { Text("Keep pages"); Spacer(); Text("\(model.pageCount) total").foregroundStyle(.secondary) }.font(.system(size: 12))
+            TextField("All pages, or 1, 3-5", text: $model.pages).textFieldStyle(.roundedBorder).accessibilityLabel("Pages to keep")
+            Picker("Rotate", selection: $model.rotationDegrees) {
+                Text("No rotation").tag(0)
+                Text("90° CW").tag(90)
+                Text("180°").tag(180)
+                Text("270° CW").tag(270)
+            }.font(.system(size: 12))
+            Text("Only listed pages are kept, in order. Leave blank to keep all pages.")
                 .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         case .mergePDF:
             ScrollView {

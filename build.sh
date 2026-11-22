@@ -25,6 +25,19 @@ if [[ "$configuration" == "debug" ]]; then
 fi
 swift -module-cache-path "$PWD/.build/IconModuleCache" scripts/MakeIcon.swift "$PWD/.build/AppIcon.iconset"
 iconutil -c icns "$PWD/.build/AppIcon.iconset" -o "$app_path/Contents/Resources/AppIcon.icns"
-codesign --force --sign - "$app_path"
-codesign --verify --strict "$app_path"
+sign_identity="${SIGN_IDENTITY:-}"
+if [[ -z "$sign_identity" ]]; then
+  sign_identity="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:/ {print $2; exit}')"
+fi
+if [[ -z "$sign_identity" ]]; then
+  sign_identity="$(security find-identity -v -p codesigning 2>/dev/null | awk '/^[[:space:]]*[0-9]+\)/ {print $2; exit}')"
+fi
+if [[ -n "$sign_identity" ]]; then
+  echo "Signing $app_path with identity $sign_identity"
+  codesign --force --deep --sign "$sign_identity" "$app_path"
+else
+  echo "No signing identity found; falling back to ad-hoc signature" >&2
+  codesign --force --deep --sign - "$app_path"
+fi
+codesign --verify --deep --strict "$app_path"
 echo "Built $app_path"

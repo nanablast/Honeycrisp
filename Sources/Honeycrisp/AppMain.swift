@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Combine
+import ServiceManagement
 import HoneycrispCore
 
 @main
@@ -89,28 +90,29 @@ enum HoneycrispApp {
     func chooseFile() {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
-        panel.title = "Choose a file to convert"; panel.prompt = "Choose"
-        panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
+        panel.title = "Choose files to convert"; panel.prompt = "Choose"
+        panel.canChooseDirectories = true; panel.allowsMultipleSelection = true
         if panel.runModal() == .OK { openFiles(panel.urls) }
     }
 
     func openFiles(_ urls: [URL]) {
         if !started { start() }
-        guard urls.count == 1, let source = urls.first else {
-            let alert = NSAlert(); alert.messageText = "Choose one file at a time."
-            alert.informativeText = "For PDF merging, choose one PDF and use the Merge tool to add more."
+        let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !existing.isEmpty else {
+            let alert = NSAlert(); alert.messageText = "Choose an existing file or folder."
+            alert.informativeText = "The selected item could not be found."
             alert.runModal(); return
         }
         guard !model.busy else { return }
         nativeRingPanel?.close()
         let point = NSEvent.mouseLocation
-        let origin = ConversionOrigin(urls: [source], screenPoint: point)
+        let origin = ConversionOrigin(urls: existing, screenPoint: point)
         let panel = FloatingPanel(keyboard: true)
         panel.hasShadow = false
-        panel.title = "Convert \(source.lastPathComponent)"
+        panel.title = existing.count == 1 ? "Convert \(existing[0].lastPathComponent)" : "Convert \(existing.count) items"
         panel.contentView = NSHostingView(rootView: RingView(model: nativeRing, showSource: true))
         position(panel, size: CGSize(width: 312, height: 312), around: point)
-        nativeRing.configure(source: source, tools: false, keyboard: true) { [weak self, weak panel] action in
+        nativeRing.configure(sources: existing, tools: false, keyboard: true) { [weak self, weak panel] action in
             panel?.close(); self?.nativeRingPanel = nil
             self?.perform(action, origin: origin)
         }
@@ -119,12 +121,12 @@ enum HoneycrispApp {
     }
 
     func perform(_ action: RingAction, origin: ConversionOrigin) {
-        guard !model.busy else { return }
+        guard !model.busy, !origin.urls.isEmpty else { return }
         switch action {
         case .format(let format):
             var options = ConversionOptions()
             options.codec = VideoCodec(rawValue: UserDefaults.standard.string(forKey: "videoCodec") ?? "") ?? .h264
-            model.convert(ConversionRequest(source: origin.urls[0], format: format, options: options), origin: origin)
+            model.convert(ConversionRequest(sources: origin.urls, format: format, options: options), origin: origin)
         case .tool(let tool): presentTool(tool, origin: origin)
         }
     }
@@ -267,7 +269,7 @@ enum HoneycrispApp {
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
-        case #selector(addFiles): return !model.busy
+        case #selector(addFiles), #selector(convertClipboard): return !model.busy
         case #selector(savePending): return !model.busy && model.unsavedCount > 0
         default: return true
         }
@@ -275,11 +277,17 @@ enum HoneycrispApp {
 
     private func rebuildStatusMenu() {
         let menu = NSMenu()
-        let title = NSMenuItem(title: model.paused ? "Honeycrisp is paused" : "Hold Shift and drag a file", action: nil, keyEquivalent: "")
+        let title = NSMenuItem(title: model.paused ? "Honeycrisp is paused" : "Hold Shift and drag files", action: nil, keyEquivalent: "")
         title.isEnabled = false; menu.addItem(title)
-        menu.addItem(.separator()); add(menu, "Convert a File…", #selector(addFiles), "")
+        menu.addItem(.separator())
+        add(menu, "Convert Files…", #selector(addFiles), "")
+        add(menu, "Convert Clipboard…", #selector(convertClipboard), "")
         add(menu, model.paused ? "Resume Finder conversion" : "Pause Finder conversion", #selector(togglePause), "")
         add(menu, "Notification Settings…", #selector(notificationSettings), "")
+        let launchItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        launchItem.target = self
+        launchItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.addItem(launchItem)
         let codecMenu = NSMenu()
         let selectedCodec = UserDefaults.standard.string(forKey: "videoCodec") ?? "h264"
         for (title, key) in [("H.264 · Most compatible", "h264"), ("HEVC · Smaller files", "hevc")] {
@@ -293,8 +301,17 @@ enum HoneycrispApp {
         if !model.recent.isEmpty {
             menu.addItem(.separator())
             for record in model.recent.prefix(5) {
-                let item = NSMenuItem(title: record.outputs.count == 1 ? record.outputs[0].lastPathComponent : "\(record.outputs.count) files from \(record.sourceName)", action: #selector(revealRecent(_:)), keyEquivalent: "")
-                item.target = self; item.representedObject = record.outputs; menu.addItem(item)
+                let title = record.outputs.count == 1 ? record.outputs[0].lastPathComponent : "\(record.outputs.count) files from \(record.sourceName)"
+                let item = NSMenuItem(title: title, action: #selector(revealRecent(_:)), keyEquivalent: "")
+                item.target = self; item.representedObject = record.outputs
+                let sub = NSMenu()
+                let showItem = NSMenuItem(title: "Show in Finder", action: #selector(revealRecent(_:)), keyEquivalent: "")
+                showItem.target = self; showItem.representedObject = record.outputs
+                let copyItem = NSMenuItem(title: "Copy Result to Clipboard", action: #selector(copyRecent(_:)), keyEquivalent: "")
+                copyItem.target = self; copyItem.representedObject = record.outputs
+                sub.addItem(showItem); sub.addItem(copyItem)
+                item.submenu = sub
+                menu.addItem(item)
             }
         }
         menu.addItem(.separator()); add(menu, "About Honeycrisp", #selector(about), ""); add(menu, "Quit Honeycrisp", #selector(quit), "q")
@@ -302,6 +319,70 @@ enum HoneycrispApp {
     }
 
     @objc private func addFiles() { chooseFile() }
+    @objc private func convertClipboard() {
+        guard !model.busy else { return }
+        let pasteboard = NSPasteboard.general
+        let fileURLs = FilePasteboard.urls(from: pasteboard).filter { FileManager.default.fileExists(atPath: $0.path) }
+        if !fileURLs.isEmpty {
+            openFiles(fileURLs)
+            return
+        }
+
+        let stagingDir = model.sessionDirectory.appendingPathComponent("clipboard-staging", isDirectory: true)
+        try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+        let imageCandidates: [(NSPasteboard.PasteboardType, String)] = [
+            (NSPasteboard.PasteboardType("com.compuserve.gif"), "gif"),
+            (.png, "png"),
+            (.tiff, "tiff")
+        ]
+        for (type, ext) in imageCandidates {
+            if let data = pasteboard.data(forType: type), !data.isEmpty {
+                let staged = stagingDir.appendingPathComponent("Clipboard-\(UUID().uuidString.prefix(6)).\(ext)")
+                if (try? data.write(to: staged)) != nil {
+                    openFiles([staged])
+                    return
+                }
+            }
+        }
+
+        if let text = pasteboard.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let looksMarkdown = text.contains("# ") || text.contains("```") || text.contains("\n- ") || text.contains("\n| ")
+            let ext = looksMarkdown ? "md" : "txt"
+            let staged = stagingDir.appendingPathComponent("Clipboard-\(UUID().uuidString.prefix(6)).\(ext)")
+            if (try? text.write(to: staged, atomically: true, encoding: .utf8)) != nil {
+                openFiles([staged])
+                return
+            }
+        }
+
+        NSSound.beep()
+        let alert = NSAlert()
+        alert.messageText = "Nothing to convert on Clipboard"
+        alert.informativeText = "Copy files, an image, Markdown, or plain text first."
+        alert.runModal()
+    }
+    @objc private func toggleLaunchAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled {
+                try service.unregister()
+            } else {
+                try service.register()
+            }
+        } catch {
+            NSSound.beep()
+        }
+        rebuildStatusMenu()
+    }
+    @objc private func copyRecent(_ sender: NSMenuItem) {
+        guard let urls = sender.representedObject as? [URL] else { return }
+        let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !existing.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.writeObjects(existing as [NSURL])
+    }
     @objc private func savePending() { Task { await model.saveAllResults() } }
     @objc private func notificationSettings() { Task { await notifications.openSettings() } }
     @objc private func closeWindow() {

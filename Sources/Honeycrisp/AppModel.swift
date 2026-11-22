@@ -59,14 +59,25 @@ struct RecentConversion: Identifiable, Sendable {
     func convert(_ request: ConversionRequest, origin: ConversionOrigin) -> Task<Void, Never>? {
         guard !busy, let source = request.sources.first else { return nil }
         busy = true
+        let sourceLabel = request.sources.count > 1
+            ? "\(source.lastPathComponent) + \(request.sources.count - 1) more"
+            : source.lastPathComponent
         let title = request.tool.map { $0.title } ?? (request.format == .extract ? "Extracting archive" : "Converting to \(request.format.label)")
-        let job = JobModel(title: title, detail: source.lastPathComponent)
+        let job = JobModel(title: title, detail: sourceLabel)
         let directory = sessionDirectory.appendingPathComponent(job.id.uuidString, isDirectory: true)
+        let destinationFolder: URL
+        if source.path.hasPrefix(sessionDirectory.path) {
+            destinationFolder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? source.deletingLastPathComponent()
+        } else {
+            destinationFolder = source.deletingLastPathComponent()
+        }
+        let isClipboardSource = source.path.hasPrefix(sessionDirectory.path)
+        let clipboardTempFile = source
         job.cancel = { [weak self] in self?.task?.cancel() }
         showJob?(job, origin.screenPoint)
         historyChanged?()
 
-        let conversion = Task { [weak self] in
+        let conversion = Task { [weak self, job] in
             guard let self else { return }
             var keepDirectory = false
             do {
@@ -77,15 +88,15 @@ struct RecentConversion: Identifiable, Sendable {
                 }
                 try Task.checkCancellation()
                 job.state = .saving
-                job.title = "Saving beside your original"
+                job.title = isClipboardSource ? "Saving to Downloads" : "Saving beside your original"
                 job.cancel = nil
-                let delivery = await self.writer.saveCopies(of: results, to: source.deletingLastPathComponent())
+                let delivery = await self.writer.saveCopies(of: results, to: destinationFolder)
                 job.outputs = delivery.saved.map(\.destination)
                 if delivery.remaining.isEmpty {
-                    self.complete(job, sourceName: source.lastPathComponent)
+                    self.complete(job, sourceName: sourceLabel)
                 } else {
                     keepDirectory = true
-                    self.pending.append(PendingConversion(job: job, sourceName: source.lastPathComponent, directory: directory, remaining: delivery.remaining))
+                    self.pending.append(PendingConversion(job: job, sourceName: sourceLabel, directory: directory, remaining: delivery.remaining))
                     self.needsSave(job, count: delivery.remaining.count, error: delivery.errorDescription)
                 }
             } catch {
@@ -98,7 +109,12 @@ struct RecentConversion: Identifiable, Sendable {
                     job.detail = error.localizedDescription
                 }
             }
-            if !keepDirectory { await self.writer.removeTemporaryDirectory(directory) }
+            if !keepDirectory {
+                await self.writer.removeTemporaryDirectory(directory)
+                if isClipboardSource {
+                    try? FileManager.default.removeItem(at: clipboardTempFile)
+                }
+            }
             self.busy = false
             self.task = nil
             self.historyChanged?()

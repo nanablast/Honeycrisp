@@ -8,12 +8,14 @@ import HoneycrispCore
     private var panel: FloatingPanel?
     private var monitor: Any?
     private var timer: Timer?
+    private var pendingHideWorkItem: DispatchWorkItem?
     private var mouseWasDown = false
     private var mouseDownPoint = CGPoint.zero
     private var initialPasteboardChange = 0
     private var presentedURLs: [URL] = []
     private var handlingDrop = false
     var onAction: ((RingAction, ConversionOrigin) -> Void)?
+    var isPolling: Bool { timer != nil }
 
     init(model: AppModel) { appModel = model }
 
@@ -21,20 +23,64 @@ import HoneycrispCore
         guard monitor == nil else { return }
         // Mouse-only observation does not capture typed keys or replace Finder shortcuts.
         monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            let eventType = event.type
             MainActor.assumeIsolated {
-                if event.type == .leftMouseDown { self?.beginMouseSequence() }
-                self?.tick()
+                self?.handleGlobalMouseEvent(type: eventType)
             }
         }
-        // During AppKit's native drag loop modifier changes may not produce mouse movement.
-        let timer = Timer(timeInterval: 0.035, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
     }
 
     func stop() {
         if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil; timer?.invalidate(); timer = nil; hide()
+        monitor = nil
+        cancelPendingHide()
+        stopPolling()
+        mouseWasDown = false
+        hide()
+    }
+
+    func handleGlobalMouseEvent(
+        type: NSEvent.EventType,
+        leftMouseDown: Bool = (NSEvent.pressedMouseButtons & 1 != 0)
+    ) {
+        switch type {
+        case .leftMouseDown:
+            if appModel?.paused == true { return }
+            cancelPendingHide()
+            beginMouseSequence()
+            startPolling()
+            tick(leftMouseDown: leftMouseDown)
+        case .leftMouseDragged:
+            if leftMouseDown {
+                cancelPendingHide()
+                startPolling()
+            }
+            tick(leftMouseDown: leftMouseDown)
+        case .leftMouseUp:
+            tick(leftMouseDown: leftMouseDown)
+        default:
+            break
+        }
+    }
+
+    private func startPolling() {
+        guard timer == nil else { return }
+        // Poll only while the left mouse button is down so AppKit's drag loop can still reflect Shift/Option changes.
+        let timer = Timer(timeInterval: 0.035, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func stopPolling() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func cancelPendingHide() {
+        pendingHideWorkItem?.cancel()
+        pendingHideWorkItem = nil
     }
 
     private func beginMouseSequence() {
@@ -44,19 +90,26 @@ import HoneycrispCore
         initialPasteboardChange = NSPasteboard(name: .drag).changeCount
     }
 
-    private func tick() {
+    private func tick(leftMouseDown: Bool = (NSEvent.pressedMouseButtons & 1 != 0)) {
         guard !handlingDrop else { return }
-        let down = NSEvent.pressedMouseButtons & 1 != 0
-        if !down {
+        if !leftMouseDown {
+            stopPolling()
             if mouseWasDown {
                 mouseWasDown = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                    if NSEvent.pressedMouseButtons & 1 == 0 { self?.hide() }
+                cancelPendingHide()
+                let workItem = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.pendingHideWorkItem = nil
+                    if NSEvent.pressedMouseButtons & 1 == 0 { self.hide() }
                 }
+                pendingHideWorkItem = workItem
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: workItem)
             }
             return
         }
+        cancelPendingHide()
         if !mouseWasDown { beginMouseSequence() }
+        startPolling()
         guard let appModel, !appModel.paused, !appModel.busy else { hide(); return }
         // Do not intercept drags within Honeycrisp's own file chooser or tools.
         guard !NSApp.isActive || panel?.isVisible == true else { return }
@@ -68,15 +121,14 @@ import HoneycrispCore
         guard pasteboard.changeCount != initialPasteboardChange || !presentedURLs.isEmpty else { return }
         if presentedURLs.isEmpty {
             let urls = FilePasteboard.urls(from: pasteboard)
-            // One source per job; never silently convert only the first item of a selection.
-            guard urls.count == 1, FileManager.default.fileExists(atPath: urls[0].path) else { return }
+            guard !urls.isEmpty, urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else { return }
             present(urls, at: pointer, tools: flags.contains(.option))
         }
         updateSelection(at: pointer, flags: flags)
     }
 
     private func present(_ urls: [URL], at pointer: CGPoint, tools: Bool) {
-        guard let source = urls.first else { return }
+        guard !urls.isEmpty else { return }
         presentedURLs = urls
         let panel = self.panel ?? makePanel()
         let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
@@ -84,12 +136,15 @@ import HoneycrispCore
         let center = CGPoint(x: min(max(pointer.x, visible.minX + 158), visible.maxX - 158), y: min(max(pointer.y, visible.minY + 158), visible.maxY - 158))
         panel.setFrame(CGRect(x: center.x - 156, y: center.y - 156, width: 312, height: 312), display: false)
         let origin = ConversionOrigin(urls: urls, screenPoint: center)
-        ring.configure(source: source, tools: tools) { [weak self] action in
+        ring.configure(sources: urls, tools: tools) { [weak self] action in
             guard let self else { return }
             self.handlingDrop = true
             self.hide()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
                 self.handlingDrop = false
+                if NSEvent.pressedMouseButtons & 1 == 0 {
+                    self.stopPolling()
+                }
                 self.onAction?(action, origin)
             }
         }
@@ -107,7 +162,7 @@ import HoneycrispCore
         let host = RingDropHostingView(model: ring)
         host.onUpdate = { [weak self] info in
             self?.updateSelection(at: NSEvent.mouseLocation, flags: NSEvent.modifierFlags)
-            return FilePasteboard.urls(from: info.draggingPasteboard).count == 1 ? .copy : []
+            return !FilePasteboard.urls(from: info.draggingPasteboard).isEmpty ? .copy : []
         }
         host.onDrop = { [weak self] info in
             guard let self else { return false }
