@@ -2,6 +2,7 @@ import Testing
 import Foundation
 import CoreGraphics
 import CoreText
+import CoreVideo
 import ImageIO
 import UniformTypeIdentifiers
 import AVFoundation
@@ -53,6 +54,130 @@ private struct Fixture {
         let bundled = Bundle.module.url(forResource: "clip", withExtension: "mov", subdirectory: "Fixtures")!
         let url = root.appendingPathComponent("clip.mov")
         try FileManager.default.copyItem(at: bundled, to: url)
+        return url
+    }
+    func syntheticVideo(
+        fps: Int = 60,
+        width: Int = 320,
+        height: Int = 180,
+        seconds: Double = 1.2,
+        includeAudio: Bool = true,
+        name: String = "clip60.mov"
+    ) async throws -> URL {
+        let url = root.appendingPathComponent(name)
+        let videoOnlyURL = includeAudio ? root.appendingPathComponent("video-only-\(UUID().uuidString)-\(name)") : url
+        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: videoOnlyURL)
+
+        let writer = try AVAssetWriter(outputURL: videoOnlyURL, fileType: .mov)
+        let videoSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 1_800_000,
+                AVVideoExpectedSourceFrameRateKey: fps,
+                AVVideoMaxKeyFrameIntervalKey: fps
+            ]
+        ]
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        videoInput.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height
+            ]
+        )
+        writer.add(videoInput)
+
+        guard writer.startWriting() else {
+            throw writer.error ?? ConversionError.failed("Could not start synthetic video writer.")
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        let totalFrames = max(2, Int((seconds * Double(fps)).rounded()))
+        for frameIndex in 0..<totalFrames {
+            while !videoInput.isReadyForMoreMediaData {
+                guard writer.status == .writing else {
+                    throw writer.error ?? ConversionError.failed("Synthetic video writer stopped unexpectedly.")
+                }
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            var maybeBuffer: CVPixelBuffer?
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                width,
+                height,
+                kCVPixelFormatType_32BGRA,
+                [kCVPixelBufferCGImageCompatibilityKey: true, kCVPixelBufferCGBitmapContextCompatibilityKey: true] as CFDictionary,
+                &maybeBuffer
+            )
+            guard status == kCVReturnSuccess, let pb = maybeBuffer else {
+                throw ConversionError.failed("Could not create test pixel buffer.")
+            }
+            CVPixelBufferLockBaseAddress(pb, [])
+            if let base = CVPixelBufferGetBaseAddress(pb) {
+                let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+                if let ctx = CGContext(
+                    data: base,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+                ) {
+                    ctx.setFillColor(CGColor(red: 0.12, green: 0.25, blue: 0.45, alpha: 1))
+                    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                    ctx.setFillColor(CGColor(red: 0.95, green: 0.45, blue: 0.15, alpha: 1))
+                    let barX = CGFloat((frameIndex * 9) % max(1, width - 32))
+                    ctx.fill(CGRect(x: barX, y: 20, width: 32, height: CGFloat(height - 40)))
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+            let pts = CMTime(value: CMTimeValue(frameIndex), timescale: CMTimeScale(fps))
+            guard adaptor.append(pb, withPresentationTime: pts) else {
+                throw writer.error ?? ConversionError.failed("Failed appending synthetic video frame \(frameIndex).")
+            }
+        }
+        videoInput.markAsFinished()
+
+        await writer.finishWriting()
+        guard writer.status == .completed else {
+            throw writer.error ?? ConversionError.failed("Could not finish synthetic video-only fixture.")
+        }
+
+        if !includeAudio {
+            return url
+        }
+
+        defer { try? FileManager.default.removeItem(at: videoOnlyURL) }
+        let videoAsset = AVURLAsset(url: videoOnlyURL)
+        let audioSourceURL = Bundle.module.url(forResource: "clip", withExtension: "mov", subdirectory: "Fixtures")!
+        let audioAsset = AVURLAsset(url: audioSourceURL)
+
+        let composition = AVMutableComposition()
+        let srcVideoTrack = try #require(try await videoAsset.loadTracks(withMediaType: .video).first)
+        let videoDuration = try await videoAsset.load(.duration)
+        let compVideoTrack = try #require(composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+        try compVideoTrack.insertTimeRange(CMTimeRange(start: .zero, duration: videoDuration), of: srcVideoTrack, at: .zero)
+
+        let srcAudioTrack = try #require(try await audioAsset.loadTracks(withMediaType: .audio).first)
+        let audioAssetDuration = try await srcAudioTrack.load(.timeRange).duration
+        let compAudioTrack = try #require(composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+        var cursor = CMTime.zero
+        while cursor < videoDuration {
+            let remaining = videoDuration - cursor
+            let slice = CMTimeMinimum(audioAssetDuration, remaining)
+            guard slice.seconds > 0 else { break }
+            try compAudioTrack.insertTimeRange(CMTimeRange(start: .zero, duration: slice), of: srcAudioTrack, at: cursor)
+            cursor = cursor + slice
+        }
+
+        let session = try #require(AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough))
+        try await session.export(to: url, as: .mov)
         return url
     }
 }
@@ -866,5 +991,154 @@ struct ConversionTests {
         let outputs = try await ConversionService().convert(.init(source: jsonURL, format: .pdf), in: fixture.output)
         let text = PDFDocument(url: outputs[0])?.string ?? ""
         #expect(text.contains("Honeycrisp"))
+    }
+
+    @Test func highFrameRatePreservedAcrossTrimConvertCropAndCompress() async throws {
+        #expect(VideoConverter.resolvedTargetFrameRate(sourceFPS: 60, requested: .original) == 60)
+        #expect(VideoConverter.resolvedTargetFrameRate(sourceFPS: 60, requested: .fps30) == 30)
+        #expect(VideoConverter.resolvedTargetFrameRate(sourceFPS: 30, requested: .fps60) == 30)
+        #expect(VideoConverter.resolvedTargetFrameRate(sourceFPS: 120, requested: .fps60) == 60)
+        #expect(VideoConverter.resolvedTargetFrameRate(sourceFPS: 0, requested: .original) == 30)
+
+        let fixture = try Fixture(); defer { fixture.clean() }
+        let source60 = try await fixture.syntheticVideo(fps: 60, seconds: 1.5, includeAudio: true, name: "source60.mov")
+        let source30 = try await fixture.syntheticVideo(fps: 30, seconds: 1.2, includeAudio: true, name: "source30.mov")
+        let silent60 = try await fixture.syntheticVideo(fps: 60, seconds: 1.2, includeAudio: false, name: "silent60.mov")
+
+        func videoTrackStats(_ url: URL) async throws -> (
+            fps: Float,
+            minFrameDurationSeconds: Double,
+            effectiveFPS: Double,
+            size: CGSize,
+            duration: Double,
+            codec: FourCharCode
+        ) {
+            let asset = AVURLAsset(url: url)
+            let duration = try await asset.load(.duration).seconds
+            let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
+            let fps = try await track.load(.nominalFrameRate)
+            let minFrameDurationSeconds = try await track.load(.minFrameDuration).seconds
+            let size = try await track.load(.naturalSize)
+            let desc = try #require(try await track.load(.formatDescriptions).first)
+
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(
+                track: track,
+                outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)]
+            )
+            reader.add(output)
+            reader.startReading()
+            var decodedFrames = 0
+            while output.copyNextSampleBuffer() != nil {
+                decodedFrames += 1
+            }
+            let effectiveFPS = duration > 0 ? Double(decodedFrames) / duration : 0
+            return (fps, minFrameDurationSeconds, effectiveFPS, size, duration, CMFormatDescriptionGetMediaSubType(desc))
+        }
+
+        // 1. Trim MOV -> MOV & MOV -> MP4 preserve decoded 60 fps playback
+        var trimOpts = ConversionOptions()
+        trimOpts.trimStart = 0.2
+        trimOpts.trimEnd = 1.0
+        let trimmedMOV = try await ConversionService().convert(
+            .init(source: source60, format: .mov, tool: .trimVideo, options: trimOpts),
+            in: fixture.output.appendingPathComponent("trim-mov")
+        )
+        let trimMOVStats = try await videoTrackStats(trimmedMOV[0])
+        #expect(trimMOVStats.effectiveFPS >= 58)
+        #expect(trimMOVStats.minFrameDurationSeconds <= 1.0 / 58.0)
+        #expect(abs(trimMOVStats.duration - 0.8) < 0.2)
+
+        let trimmedMP4 = try await ConversionService().convert(
+            .init(source: source60, format: .mp4, tool: .trimVideo, options: trimOpts),
+            in: fixture.output.appendingPathComponent("trim-mp4")
+        )
+        let trimMP4Stats = try await videoTrackStats(trimmedMP4[0])
+        #expect(trimMP4Stats.effectiveFPS >= 58)
+        #expect(trimMP4Stats.minFrameDurationSeconds <= 1.0 / 58.0)
+        #expect(abs(trimMP4Stats.duration - 0.8) < 0.2)
+
+        // 2. Format convert MOV -> MP4 passthrough AND MOV -> MP4 HEVC transcode both keep >= 58 fps
+        let passthroughMP4 = try await ConversionService().convert(
+            .init(source: source60, format: .mp4),
+            in: fixture.output.appendingPathComponent("convert-mp4")
+        )
+        let passStats = try await videoTrackStats(passthroughMP4[0])
+        #expect(passStats.fps >= 58)
+
+        var hevcOpts = ConversionOptions()
+        hevcOpts.codec = .hevc
+        let hevcMP4 = try await ConversionService().convert(
+            .init(source: source60, format: .mp4, options: hevcOpts),
+            in: fixture.output.appendingPathComponent("convert-hevc")
+        )
+        let hevcStats = try await videoTrackStats(hevcMP4[0])
+        #expect(hevcStats.fps >= 58)
+        #expect(hevcStats.codec == kCMVideoCodecType_HEVC)
+
+        // 3. Crop 60 fps keeps dimensions & >= 58 fps
+        var cropOpts = ConversionOptions()
+        cropOpts.crop = NormalizedCrop(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+        let cropped = try await ConversionService().convert(
+            .init(source: source60, format: .mp4, tool: .cropVideo, options: cropOpts),
+            in: fixture.output.appendingPathComponent("crop-60")
+        )
+        let cropStats = try await videoTrackStats(cropped[0])
+        #expect(cropStats.size.width == 160 && cropStats.size.height == 90)
+        #expect(cropStats.fps >= 58)
+
+        // 4. Compress frame-rate options: .original stays >= 58, .fps30 -> ~30, .fps24 -> ~24, 30fps + .fps60 stays <= 31
+        var compOrig = ConversionOptions(); compOrig.videoFrameRate = .original
+        let outOrig = try await ConversionService().convert(
+            .init(source: source60, format: .mp4, tool: .compressVideo, options: compOrig),
+            in: fixture.output.appendingPathComponent("comp-orig")
+        )
+        #expect(try await videoTrackStats(outOrig[0]).fps >= 58)
+
+        var comp30 = ConversionOptions(); comp30.videoFrameRate = .fps30
+        let out30 = try await ConversionService().convert(
+            .init(source: source60, format: .mp4, tool: .compressVideo, options: comp30),
+            in: fixture.output.appendingPathComponent("comp-30")
+        )
+        let fps30 = try await videoTrackStats(out30[0]).fps
+        #expect(fps30 >= 28 && fps30 <= 32)
+
+        var comp24 = ConversionOptions(); comp24.videoFrameRate = .fps24
+        let out24 = try await ConversionService().convert(
+            .init(source: source60, format: .mp4, tool: .compressVideo, options: comp24),
+            in: fixture.output.appendingPathComponent("comp-24")
+        )
+        let fps24 = try await videoTrackStats(out24[0]).fps
+        #expect(fps24 >= 22 && fps24 <= 26)
+
+        var compNoUpsample = ConversionOptions(); compNoUpsample.videoFrameRate = .fps60
+        let outNoUpsample = try await ConversionService().convert(
+            .init(source: source30, format: .mp4, tool: .compressVideo, options: compNoUpsample),
+            in: fixture.output.appendingPathComponent("comp-30to60")
+        )
+        #expect(try await videoTrackStats(outNoUpsample[0]).fps <= 31)
+
+        // 5. Silent 60 fps video (no audio track) succeeds across trim, crop, compress and keeps >= 58 fps
+        let silentTrim = try await ConversionService().convert(
+            .init(source: silent60, format: .mp4, tool: .trimVideo, options: trimOpts),
+            in: fixture.output.appendingPathComponent("silent-trim")
+        )
+        let silentTrimStats = try await videoTrackStats(silentTrim[0])
+        #expect(silentTrimStats.effectiveFPS >= 58)
+        #expect(silentTrimStats.minFrameDurationSeconds <= 1.0 / 58.0)
+
+        let silentCrop = try await ConversionService().convert(
+            .init(source: silent60, format: .mp4, tool: .cropVideo, options: cropOpts),
+            in: fixture.output.appendingPathComponent("silent-crop")
+        )
+        let silentCropStats = try await videoTrackStats(silentCrop[0])
+        #expect(silentCropStats.fps >= 58)
+
+        let silentComp = try await ConversionService().convert(
+            .init(source: silent60, format: .mp4, tool: .compressVideo, options: compOrig),
+            in: fixture.output.appendingPathComponent("silent-comp")
+        )
+        let silentCompStats = try await videoTrackStats(silentComp[0])
+        #expect(silentCompStats.fps >= 58)
     }
 }

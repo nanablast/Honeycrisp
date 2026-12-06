@@ -68,6 +68,7 @@ enum HoneycrispApp {
     private var statusItem: NSStatusItem?
     private var localMonitor: Any?
     private var started = false
+    private var launchAtLoginEnabled = false
 
     func start() {
         guard !started else { return }; started = true
@@ -81,9 +82,10 @@ enum HoneycrispApp {
         globalDrag.onAction = { [weak self] action, origin in self?.perform(action, origin: origin) }
         globalDrag.start()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem?.button?.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "Honeycrisp")
+        statusItem?.button?.image = HoneycrispStatusBarIcon.makeImage()
         statusItem?.button?.toolTip = "Honeycrisp — hold Shift and drag a file"
         rebuildStatusMenu()
+        refreshLaunchAtLoginStatusAsync()
         installKeyboardMonitor()
     }
 
@@ -286,7 +288,7 @@ enum HoneycrispApp {
         add(menu, "Notification Settings…", #selector(notificationSettings), "")
         let launchItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         launchItem.target = self
-        launchItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        launchItem.state = launchAtLoginEnabled ? .on : .off
         menu.addItem(launchItem)
         let codecMenu = NSMenu()
         let selectedCodec = UserDefaults.standard.string(forKey: "videoCodec") ?? "h264"
@@ -362,18 +364,39 @@ enum HoneycrispApp {
         alert.informativeText = "Copy files, an image, Markdown, or plain text first."
         alert.runModal()
     }
-    @objc private func toggleLaunchAtLogin() {
-        let service = SMAppService.mainApp
-        do {
-            if service.status == .enabled {
-                try service.unregister()
-            } else {
-                try service.register()
+    private func refreshLaunchAtLoginStatusAsync() {
+        Task.detached(priority: .utility) { [weak self] in
+            let enabled = SMAppService.mainApp.status == .enabled
+            await MainActor.run { [weak self] in
+                guard let self, self.launchAtLoginEnabled != enabled else { return }
+                self.launchAtLoginEnabled = enabled
+                self.rebuildStatusMenu()
             }
-        } catch {
-            NSSound.beep()
         }
-        rebuildStatusMenu()
+    }
+    @objc private func toggleLaunchAtLogin() {
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let service = SMAppService.mainApp
+            var didError = false
+            do {
+                if service.status == .enabled {
+                    try await service.unregister()
+                } else {
+                    try service.register()
+                }
+            } catch {
+                didError = true
+            }
+            let enabled = service.status == .enabled
+            await MainActor.run { [weak self] in
+                if didError {
+                    NSSound.beep()
+                }
+                guard let self else { return }
+                self.launchAtLoginEnabled = enabled
+                self.rebuildStatusMenu()
+            }
+        }
     }
     @objc private func copyRecent(_ sender: NSMenuItem) {
         guard let urls = sender.representedObject as? [URL] else { return }
@@ -405,5 +428,86 @@ enum HoneycrispApp {
     func stop() {
         globalDrag.stop(); if let localMonitor { NSEvent.removeMonitor(localMonitor) }
         toolModel?.close(); model.shutdown()
+    }
+}
+
+private enum HoneycrispStatusBarIcon {
+    static func makeImage() -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: false) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.setShouldAntialias(true)
+            ctx.setAllowsAntialiasing(true)
+
+            let strokeWidth: CGFloat = 1.20
+            ctx.setStrokeColor(NSColor.black.cgColor)
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.setLineWidth(strokeWidth)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            // Top-left source document (outlined)
+            ctx.addPath(documentPath(x: 2.3, y: 9.4, width: 5.0, height: 6.0, fold: 1.75, radius: 1.05))
+            ctx.strokePath()
+
+            // Bottom-right converted document (filled)
+            ctx.addPath(documentPath(x: 10.35, y: 2.0, width: 5.85, height: 6.8, fold: 2.0, radius: 1.3))
+            ctx.fillPath()
+
+            // Top-right curved conversion arrow (left -> right-down)
+            let topArc = CGMutablePath()
+            topArc.move(to: CGPoint(x: 9.4, y: 14.1))
+            topArc.addQuadCurve(to: CGPoint(x: 13.5, y: 10.65), control: CGPoint(x: 13.5, y: 14.1))
+            ctx.addPath(topArc)
+            ctx.strokePath()
+
+            let topChevron = CGMutablePath()
+            topChevron.move(to: CGPoint(x: 12.15, y: 11.95))
+            topChevron.addLine(to: CGPoint(x: 13.5, y: 10.5))
+            topChevron.addLine(to: CGPoint(x: 14.85, y: 11.95))
+            ctx.addPath(topChevron)
+            ctx.strokePath()
+
+            // Bottom-left curved conversion arrow (right -> left-up)
+            let bottomArc = CGMutablePath()
+            bottomArc.move(to: CGPoint(x: 8.6, y: 3.9))
+            bottomArc.addQuadCurve(to: CGPoint(x: 4.5, y: 7.35), control: CGPoint(x: 4.5, y: 3.9))
+            ctx.addPath(bottomArc)
+            ctx.strokePath()
+
+            let bottomChevron = CGMutablePath()
+            bottomChevron.move(to: CGPoint(x: 3.15, y: 6.05))
+            bottomChevron.addLine(to: CGPoint(x: 4.5, y: 7.5))
+            bottomChevron.addLine(to: CGPoint(x: 5.85, y: 6.05))
+            ctx.addPath(bottomChevron)
+            ctx.strokePath()
+
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Honeycrisp"
+        return image
+    }
+
+    private static func documentPath(
+        x: CGFloat,
+        y: CGFloat,
+        width: CGFloat,
+        height: CGFloat,
+        fold: CGFloat,
+        radius: CGFloat
+    ) -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: x + radius, y: y))
+        path.addLine(to: CGPoint(x: x + width - radius, y: y))
+        path.addQuadCurve(to: CGPoint(x: x + width, y: y + radius), control: CGPoint(x: x + width, y: y))
+        path.addLine(to: CGPoint(x: x + width, y: y + height - fold))
+        path.addLine(to: CGPoint(x: x + width - fold, y: y + height))
+        path.addLine(to: CGPoint(x: x + radius, y: y + height))
+        path.addQuadCurve(to: CGPoint(x: x, y: y + height - radius), control: CGPoint(x: x, y: y + height))
+        path.addLine(to: CGPoint(x: x, y: y + radius))
+        path.addQuadCurve(to: CGPoint(x: x + radius, y: y), control: CGPoint(x: x, y: y))
+        path.closeSubpath()
+        return path
     }
 }

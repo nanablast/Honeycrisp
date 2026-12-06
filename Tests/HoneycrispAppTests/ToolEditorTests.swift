@@ -137,6 +137,26 @@ import HoneycrispCore
         #expect(trimAudioReq.format == .wav)
     }
 
+    @Test func compressPanelLoadsSourceFrameRateAndSubmitsVideoFrameRate() async throws {
+        _ = NSApplication.shared
+        let model = ToolModel(tool: .compressVideo, origin: .init(urls: [video], screenPoint: .zero))
+        defer { model.close() }
+        await model.loadTask?.value
+        #expect(!model.loading && !model.loadFailed)
+        #expect(model.videoFrameRate == .original)
+        let fps = try #require(model.sourceFrameRate)
+        #expect(fps > 1 && fps < 121)
+        #expect(model.videoSourceSummary.contains("fps"))
+
+        var submitted: ConversionRequest?
+        model.apply = { submitted = $0 }
+        model.videoFrameRate = .fps30
+        model.submit()
+        let request = try #require(submitted)
+        #expect(request.tool == .compressVideo)
+        #expect(request.options.videoFrameRate == .fps30)
+    }
+
     private func descendant<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
         if let match = view as? T { return match }
         for child in view.subviews { if let found = descendant(type, in: child) { return found } }

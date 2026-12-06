@@ -23,8 +23,13 @@ if [[ "$configuration" == "debug" ]]; then
   /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier com.yokai.Honeycrisp.debug' "$app_path/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName Honeycrisp Debug' "$app_path/Contents/Info.plist"
 fi
-swift -module-cache-path "$PWD/.build/IconModuleCache" scripts/MakeIcon.swift "$PWD/.build/AppIcon.iconset"
-iconutil -c icns "$PWD/.build/AppIcon.iconset" -o "$app_path/Contents/Resources/AppIcon.icns"
+if [[ -f "Resources/AppIcon.icns" ]]; then
+  cp "Resources/AppIcon.icns" "$app_path/Contents/Resources/AppIcon.icns"
+else
+  mkdir -p "$PWD/.build/AppIcon.iconset"
+  swift -module-cache-path "$PWD/.build/IconModuleCache" scripts/MakeIcon.swift "$PWD/.build/AppIcon.iconset"
+  iconutil -c icns "$PWD/.build/AppIcon.iconset" -o "$app_path/Contents/Resources/AppIcon.icns"
+fi
 sign_identity="${SIGN_IDENTITY:-}"
 if [[ -z "$sign_identity" ]]; then
   sign_identity="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:/ {print $2; exit}')"

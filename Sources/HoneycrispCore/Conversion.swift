@@ -16,6 +16,28 @@ public enum VideoCodec: String, Sendable, CaseIterable { case h264, hevc }
 
 public enum VideoResolution: String, Sendable, CaseIterable { case original, p1080, p720 }
 
+public enum VideoFrameRate: String, Sendable, CaseIterable {
+    case original, fps60, fps30, fps24
+
+    public var targetFPS: Double? {
+        switch self {
+        case .original: nil
+        case .fps60: 60
+        case .fps30: 30
+        case .fps24: 24
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .original: "Keep original"
+        case .fps60: "60 fps"
+        case .fps30: "30 fps"
+        case .fps24: "24 fps"
+        }
+    }
+}
+
 public struct ConversionOptions: Sendable {
     public var quality: Double = 0.82
     public var width: Int?
@@ -29,6 +51,7 @@ public struct ConversionOptions: Sendable {
     public var trimEnd: Double?
     public var codec: VideoCodec = .h264
     public var videoResolution: VideoResolution = .original
+    public var videoFrameRate: VideoFrameRate = .original
     public var pages: [Int]?
     public var pdfCompressionDPI: Int = 144
     public var pdfRotationDegrees: Int = 0

@@ -41,6 +41,8 @@ import HoneycrispCore
     @Published var gifFrameRate = 12
     @Published var gifMaxDimension = 720
     @Published var videoResolution: VideoResolution = .p1080
+    @Published var videoFrameRate: VideoFrameRate = .original
+    @Published private(set) var sourceFrameRate: Double?
     @Published var pdfCompressionDPI = 144
     var player: AVPlayer?
     var apply: ((ConversionRequest) -> Void)?
@@ -60,6 +62,21 @@ import HoneycrispCore
     var sourceSize: String {
         let bytes = (try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
+    var videoSourceSummary: String {
+        var parts = [sourceSize]
+        if dimensions.width > 0 && dimensions.height > 0 {
+            parts.append("\(Int(dimensions.width.rounded()))×\(Int(dimensions.height.rounded()))")
+        }
+        if let fps = sourceFrameRate, fps.isFinite, fps > 0 {
+            let rounded = fps.rounded()
+            if abs(fps - rounded) < 0.05 {
+                parts.append("\(Int(rounded)) fps")
+            } else {
+                parts.append(String(format: "%.2f fps", fps))
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 
     func load() async {
@@ -87,11 +104,30 @@ import HoneycrispCore
                 duration = loadedDuration
                 trimEnd = loadedDuration
                 dimensions = CGSize(width: abs(bounds.width), height: abs(bounds.height))
+                let nominalRate = (try? await track.load(.nominalFrameRate)) ?? 0
+                let minFD = (try? await track.load(.minFrameDuration)) ?? .invalid
+                let resolvedRate: Double?
+                if nominalRate.isFinite && nominalRate > 0 {
+                    resolvedRate = Double(nominalRate)
+                } else if minFD.isValid && !minFD.isIndefinite && minFD.seconds.isFinite && minFD.seconds > 0 {
+                    resolvedRate = 1.0 / minFD.seconds
+                } else {
+                    resolvedRate = nil
+                }
+                sourceFrameRate = resolvedRate
                 if tool == .trimVideo {
                     trimOutputFormat = OutputFormat.matching(source) == .mov ? .mov : .mp4
-                    let rate = (try? await track.load(.nominalFrameRate)) ?? 30
+                    if let firstDesc = (try? await track.load(.formatDescriptions))?.first {
+                        let subType = CMFormatDescriptionGetMediaSubType(firstDesc)
+                        if subType == kCMVideoCodecType_HEVC {
+                            codec = .hevc
+                        } else if subType == kCMVideoCodecType_H264 {
+                            codec = .h264
+                        }
+                    }
                     try Task.checkCancellation()
-                    trimFrameInterval = min(duration, rate.isFinite && rate > 0 ? 1 / Double(rate) : 1.0 / 30)
+                    let frameIntervalRate = resolvedRate ?? 30
+                    trimFrameInterval = min(duration, 1.0 / max(1.0, frameIntervalRate))
                     let playback = TrimPlayback(asset: asset, duration: duration, frameInterval: trimFrameInterval)
                     trimPlayback = playback
                     player = playback.player
@@ -238,6 +274,7 @@ import HoneycrispCore
         case .cropVideo: options.crop = crop; format = format == .mov ? .mov : .mp4
         case .compressVideo:
             options.videoResolution = videoResolution
+            options.videoFrameRate = videoFrameRate
             format = format == .mov ? .mov : .mp4
         case .trimAudio:
             guard trimStart.isFinite, trimEnd.isFinite, trimStart >= 0, trimEnd <= duration + 0.01, trimEnd > trimStart else { error = "The end must be after the start, inside the audio."; return }
@@ -415,15 +452,21 @@ struct ToolEditorView: View {
                 Picker("Codec", selection: $model.codec) { Text("H.264").tag(VideoCodec.h264); Text("HEVC").tag(VideoCodec.hevc) }
                     .font(.system(size: 12))
             }
+            Label("Original: \(model.videoSourceSummary)", systemImage: "film").font(.system(size: 11)).foregroundStyle(.secondary)
         case .compressVideo:
             Picker("Resolution", selection: $model.videoResolution) {
                 Text("Keep original").tag(VideoResolution.original)
                 Text("1080p HD").tag(VideoResolution.p1080)
                 Text("720p Compact").tag(VideoResolution.p720)
             }.font(.system(size: 12))
+            Picker("Frame Rate", selection: $model.videoFrameRate) {
+                ForEach(VideoFrameRate.allCases, id: \.self) { rate in
+                    Text(rate.label).tag(rate)
+                }
+            }.font(.system(size: 12))
             Picker("Codec", selection: $model.codec) { Text("H.264").tag(VideoCodec.h264); Text("HEVC").tag(VideoCodec.hevc) }
                 .font(.system(size: 12))
-            Label("Original: \(model.sourceSize)", systemImage: "film").font(.system(size: 11)).foregroundStyle(.secondary)
+            Label("Original: \(model.videoSourceSummary)", systemImage: "film").font(.system(size: 11)).foregroundStyle(.secondary)
         case .trimAudio:
             if let playback = model.trimPlayback { TrimControls(model: model, playback: playback) }
         case .splitPDF:
